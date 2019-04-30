@@ -2567,7 +2567,7 @@ static void kgsl_usermem_put_pages(struct kgsl_memdesc *memdesc)
 		if (page == NULL)
 			continue;
 		if (!(memdesc->flags & KGSL_MEMFLAGS_GPUREADONLY))
-			set_page_dirty(page);
+			set_page_dirty_lock(page);
 		put_page(page);
 	}
 }
