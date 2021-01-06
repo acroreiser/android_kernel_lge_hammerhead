@@ -3896,6 +3896,17 @@ kgsl_get_unmapped_area(struct file *file, unsigned long addr,
 
 		/*make sure there isn't a GPU only mapping at this address */
 		spin_lock(&private->mem_lock);
+		/*
+		 * The gpuaddr test above ran without the lock: another mapping
+		 * of the same entry (from a thread or process sharing this
+		 * descriptor) may have claimed a GPU address since. There can
+		 * only be one GPU address for the memory descriptor.
+		 */
+		if (entry->memdesc.gpuaddr != 0) {
+			spin_unlock(&private->mem_lock);
+			ret = -EBUSY;
+			break;
+		}
 		if (kgsl_sharedmem_region_empty(private, ret, orig_len)) {
 			int ret_val;
 			/*
