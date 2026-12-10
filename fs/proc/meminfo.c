@@ -68,7 +68,14 @@ static int meminfo_proc_show(struct seq_file *m, void *v)
 	 * low watermark worth of cache, needs to stay.
 	 */
 	pagecache = pages[LRU_ACTIVE_FILE] + pages[LRU_INACTIVE_FILE];
-	pagecache -= min(pagecache / 2, wmark_low);
+
+	/*
+	 * Mapped pages cannot be reclaimed without costly unmapping and refaults.
+	 * Do not consider them available cache.
+	 */
+	pagecache -= min(pagecache, (unsigned long)global_page_state(NR_FILE_MAPPED));
+
+	pagecache -= min(pagecache, wmark_low);
 	available += pagecache;
 
 	/*
