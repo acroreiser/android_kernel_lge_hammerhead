@@ -2548,59 +2548,121 @@ err:
 	return ret;
 }
 
-static int memdesc_sg_virt(struct kgsl_memdesc *memdesc,
-	unsigned long paddr, int size)
+/*
+ * User memory (KGSL_USER_MEM_TYPE_ADDR and KGSL_USER_MEM_TYPE_ASHMEM) is
+ * pinned with get_user_pages() for as long as the GPU maps it. The pins
+ * are dropped by kgsl_sharedmem_free(), after the GPU mapping is gone.
+ */
+static void kgsl_usermem_put_pages(struct kgsl_memdesc *memdesc)
 {
+	struct scatterlist *sg;
 	int i;
-	int sglen = PAGE_ALIGN(size) / PAGE_SIZE;
+
+	if (memdesc->sg == NULL)
+		return;
+
+	for_each_sg(memdesc->sg, sg, memdesc->sglen, i) {
+		struct page *page = sg_page(sg);
+
+		if (page == NULL)
+			continue;
+		if (!(memdesc->flags & KGSL_MEMFLAGS_GPUREADONLY))
+			set_page_dirty(page);
+		put_page(page);
+	}
+}
+
+static struct kgsl_memdesc_ops kgsl_usermem_ops = {
+	.free = kgsl_usermem_put_pages,
+};
+
+static void *kgsl_pages_alloc(unsigned int count)
+{
+	if (count * sizeof(struct page *) < PAGE_SIZE)
+		return kzalloc(count * sizeof(struct page *), GFP_KERNEL);
+	return vmalloc(count * sizeof(struct page *));
+}
+
+static void kgsl_pages_free(void *pages, unsigned int count)
+{
+	if (count * sizeof(struct page *) < PAGE_SIZE)
+		kfree(pages);
+	else
+		vfree(pages);
+}
+
+/*
+ * Pin the user pages at useraddr for the GPU. The range must lie in one
+ * VMA, of vmfile if one is given, that the process can read and, unless
+ * the GPU mapping is read-only, write: the GPU must not get write access
+ * to memory the process itself cannot write.
+ */
+static int memdesc_sg_virt(struct kgsl_memdesc *memdesc,
+	unsigned long useraddr, size_t size, struct file *vmfile)
+{
+	struct vm_area_struct *vma;
+	struct page **pages;
+	unsigned long flags_requested = VM_READ | VM_WRITE;
+	unsigned int sglen = PAGE_ALIGN(size) >> PAGE_SHIFT;
+	int write = !(memdesc->flags & KGSL_MEMFLAGS_GPUREADONLY);
+	int npages = 0, i, ret = 0;
+
+	if (sglen == 0 || sglen > INT_MAX)
+		return -EINVAL;
+
+	if (!write)
+		flags_requested &= ~VM_WRITE;
 
 	memdesc->sg = kgsl_sg_alloc(sglen);
-
 	if (memdesc->sg == NULL)
 		return -ENOMEM;
 
-	memdesc->sglen = sglen;
-	memdesc->sglen_alloc = sglen;
-
-	sg_init_table(memdesc->sg, sglen);
-
-	spin_lock(&current->mm->page_table_lock);
-
-	for (i = 0; i < sglen; i++, paddr += PAGE_SIZE) {
-		struct page *page;
-		pmd_t *ppmd;
-		pte_t *ppte;
-		pgd_t *ppgd = pgd_offset(current->mm, paddr);
-
-		if (pgd_none(*ppgd) || pgd_bad(*ppgd))
-			goto err;
-
-		ppmd = pmd_offset(pud_offset(ppgd, paddr), paddr);
-		if (pmd_none(*ppmd) || pmd_bad(*ppmd))
-			goto err;
-
-		ppte = pte_offset_map(ppmd, paddr);
-		if (ppte == NULL)
-			goto err;
-
-		page = pfn_to_page(pte_pfn(*ppte));
-		if (!page)
-			goto err;
-
-		sg_set_page(&memdesc->sg[i], page, PAGE_SIZE, 0);
-		pte_unmap(ppte);
+	pages = kgsl_pages_alloc(sglen);
+	if (pages == NULL) {
+		ret = -ENOMEM;
+		goto err;
 	}
 
-	spin_unlock(&current->mm->page_table_lock);
+	down_read(&current->mm->mmap_sem);
+	vma = find_vma(current->mm, useraddr);
+	if (vma == NULL || vma->vm_start > useraddr ||
+	    vma->vm_end - useraddr < (unsigned long) sglen << PAGE_SHIFT ||
+	    (vmfile != NULL && vma->vm_file != vmfile) ||
+	    (vma->vm_flags & flags_requested) != flags_requested) {
+		ret = -EFAULT;
+	} else {
+		npages = get_user_pages(current, current->mm, useraddr, sglen,
+					write, 0, pages, NULL);
+		if (npages < 0) {
+			ret = npages;
+			npages = 0;
+		} else if (npages != sglen) {
+			ret = -EFAULT;
+		}
+	}
+	up_read(&current->mm->mmap_sem);
 
+	if (ret)
+		goto err;
+
+	memdesc->sglen = sglen;
+	memdesc->sglen_alloc = sglen;
+	sg_init_table(memdesc->sg, sglen);
+	for (i = 0; i < sglen; i++)
+		sg_set_page(&memdesc->sg[i], pages[i], PAGE_SIZE, 0);
+	memdesc->ops = &kgsl_usermem_ops;
+
+	kgsl_pages_free(pages, sglen);
 	return 0;
 
 err:
-	spin_unlock(&current->mm->page_table_lock);
-	kgsl_sg_free(memdesc->sg,  sglen);
+	for (i = 0; i < npages; i++)
+		put_page(pages[i]);
+	if (pages != NULL)
+		kgsl_pages_free(pages, sglen);
+	kgsl_sg_free(memdesc->sg, sglen);
 	memdesc->sg = NULL;
-
-	return -EINVAL;
+	return ret;
 }
 
 static int kgsl_setup_useraddr(struct kgsl_mem_entry *entry,
@@ -2655,7 +2717,7 @@ static int kgsl_setup_useraddr(struct kgsl_mem_entry *entry,
 		entry->memdesc.gpuaddr = entry->memdesc.useraddr;
 
 	return memdesc_sg_virt(&entry->memdesc, entry->memdesc.useraddr,
-				size);
+				size, NULL);
 }
 
 #ifdef CONFIG_ASHMEM
@@ -2708,7 +2770,7 @@ static int kgsl_setup_ashmem(struct kgsl_mem_entry *entry,
 	if (kgsl_memdesc_use_cpu_map(&entry->memdesc))
 		entry->memdesc.gpuaddr = entry->memdesc.useraddr;
 
-	ret = memdesc_sg_virt(&entry->memdesc, useraddr, size);
+	ret = memdesc_sg_virt(&entry->memdesc, useraddr, size, vmfile);
 	if (ret)
 		goto err;
 
@@ -2929,6 +2991,11 @@ static long kgsl_ioctl_map_user_mem(struct kgsl_device_private *dev_priv,
 	return result;
 
 error_attach:
+	if (entry->memtype == KGSL_MEM_ENTRY_USER ||
+	    entry->memtype == KGSL_MEM_ENTRY_ASHMEM) {
+		kgsl_usermem_put_pages(&entry->memdesc);
+		kgsl_sg_free(entry->memdesc.sg, entry->memdesc.sglen_alloc);
+	}
 	switch (entry->memtype) {
 	case KGSL_MEM_ENTRY_PMEM:
 	case KGSL_MEM_ENTRY_ASHMEM:
