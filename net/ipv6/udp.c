@@ -424,10 +424,11 @@ try_again:
 				sin6->sin6_scope_id = IP6CB(skb)->iif;
 		}
 		*addr_len = sizeof(*sin6);
-
+#ifdef CONFIG_BPF_SYSCALL
 		if (cgroup_bpf_enabled)
 			BPF_CGROUP_RUN_PROG_UDP6_RECVMSG_LOCK(sk,
 						(struct sockaddr *)sin6);
+#endif
 	}
 	if (is_udp4) {
 		if (inet->cmsg_flags)
@@ -864,8 +865,11 @@ static int udpv6_pre_connect(struct sock *sk, struct sockaddr *uaddr,
 
 	if (addr_len < SIN6_LEN_RFC2133)
 		return -EINVAL;
-
+#ifdef CONFIG_BPF_SYSCALL
 	return BPF_CGROUP_RUN_PROG_INET6_CONNECT_LOCK(sk, uaddr);
+#else
+	return 0;
+#endif
 }
 
 /**
@@ -1155,7 +1159,7 @@ do_udp_sendmsg:
 	if (ipv6_addr_any(&fl6.saddr) && !ipv6_addr_any(&np->saddr))
 		fl6.saddr = np->saddr;
 	fl6.fl6_sport = inet->inet_sport;
-
+#ifdef CONFIG_BPF_SYSCALL
 	if (cgroup_bpf_enabled && !connected) {
 		err = BPF_CGROUP_RUN_PROG_UDP6_SENDMSG_LOCK(sk,
 					   (struct sockaddr *)sin6, &fl6.saddr);
@@ -1178,7 +1182,7 @@ do_udp_sendmsg:
 			fl6.daddr = sin6->sin6_addr;
 		}
 	}
-
+#endif
 	final_p = fl6_update_dst(&fl6, opt, &final);
 	if (final_p)
 		connected = 0;

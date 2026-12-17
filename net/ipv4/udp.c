@@ -897,6 +897,7 @@ int udp_sendmsg(struct kiocb *iocb, struct sock *sk, struct msghdr *msg,
 		rcu_read_unlock();
 	}
 
+#ifdef CONFIG_BPF_SYSCALL
 	if (cgroup_bpf_enabled && !connected) {
 		err = BPF_CGROUP_RUN_PROG_UDP4_SENDMSG_LOCK(sk,
 					    (struct sockaddr *)usin, &ipc.addr);
@@ -912,6 +913,7 @@ int udp_sendmsg(struct kiocb *iocb, struct sock *sk, struct msghdr *msg,
 			dport = usin->sin_port;
 		}
 	}
+#endif
 
 	saddr = ipc.addr;
 	ipc.addr = faddr = daddr;
@@ -1254,9 +1256,11 @@ try_again:
 		memset(sin->sin_zero, 0, sizeof(sin->sin_zero));
 		*addr_len = sizeof(*sin);
 
+#ifdef CONFIG_BPF_SYSCALL
 		if (cgroup_bpf_enabled)
 			BPF_CGROUP_RUN_PROG_UDP4_RECVMSG_LOCK(sk,
 							(struct sockaddr *)sin);
+#endif
 	}
 	if (inet->cmsg_flags)
 		ip_cmsg_recv(msg, skb);
@@ -1291,7 +1295,11 @@ int udp_pre_connect(struct sock *sk, struct sockaddr *uaddr, int addr_len)
 	if (addr_len < sizeof(struct sockaddr_in))
 		return -EINVAL;
 
+#ifdef CONFIG_BPF_SYSCALL
 	return BPF_CGROUP_RUN_PROG_INET4_CONNECT_LOCK(sk, uaddr);
+#else
+	return 0;
+#endif
 }
 EXPORT_SYMBOL(udp_pre_connect);
 

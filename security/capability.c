@@ -12,6 +12,9 @@
 
 #include <linux/security.h>
 
+
+#ifdef CONFIG_BPF_SYSCALL
+
 static int cap_bpf(int cmd, union bpf_attr *attr, unsigned int size)
 {
 	return 0;
@@ -40,6 +43,8 @@ static int cap_bpf_prog_alloc_security(struct bpf_prog_aux *aux)
 }
 
 static void cap_bpf_prog_free_security(struct bpf_prog_aux *aux) {}
+
+#endif
 
 static int cap_binder_set_context_mgr(struct task_struct *mgr)
 {
@@ -926,6 +931,7 @@ static void cap_audit_rule_free(void *lsmrule)
 
 void __init security_fixup_ops(struct security_operations *ops)
 {
+#ifdef CONFIG_BPF_SYSCALL
 	set_to_cap_if_null(ops, bpf);
 	set_to_cap_if_null(ops, bpf_map);
 	set_to_cap_if_null(ops, bpf_prog);
@@ -933,6 +939,7 @@ void __init security_fixup_ops(struct security_operations *ops)
 	set_to_cap_if_null(ops, bpf_map_free_security);
 	set_to_cap_if_null(ops, bpf_prog_alloc_security);
 	set_to_cap_if_null(ops, bpf_prog_free_security);
+#endif
 	set_to_cap_if_null(ops, binder_set_context_mgr);
 	set_to_cap_if_null(ops, binder_transaction);
 	set_to_cap_if_null(ops, binder_transfer_binder);
