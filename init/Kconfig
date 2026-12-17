@@ -1218,14 +1218,28 @@ config EVENTFD
 	  If unsure, say Y.
 
 # syscall, maps, verifier
+choice
+	prompt "bpf() implementation"
+	default BPF_NONE
+
 config BPF_SYSCALL
-	bool "Enable bpf() system call"
+	bool "Real bpf() system call"
 	select ANON_INODES
 	select BPF
-	default n
 	help
 	  Enable the bpf() system call that allows to manipulate eBPF
 	  programs and maps via file descriptors.
+
+config NULLBPF_SYSCALL
+	bool "bpf() system call emulation"
+	help
+	  Enable the bpf() system call emulator for
+	  legacy non-BPF kernel or during AOSP bringup.
+
+config BPF_NONE
+	bool "None"
+
+endchoice
 
 config BPF_JIT_ALWAYS_ON
 	bool "Permanently enable BPF JIT and remove BPF interpreter"
