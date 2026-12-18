@@ -251,6 +251,9 @@ common_iface_combinations[] = {
 #ifdef MFP
 #define WL_AKM_SUITE_MFP_1X  0x000FAC05
 #define WL_AKM_SUITE_MFP_PSK 0x000FAC06
+/* firmware wpa_auth values for the SHA256 AKMs, see brcmu_wifi.h */
+#define WL_WPA2_AUTH_1X_SHA256	0x1000
+#define WL_WPA2_AUTH_PSK_SHA256	0x8000
 #endif /* MFP */
 
 
@@ -493,7 +496,7 @@ static s32 wl_mrg_ie(struct bcm_cfg80211 *cfg, u8 *ie_stream, u16 ie_size);
 static s32 wl_cp_ie(struct bcm_cfg80211 *cfg, u8 *dst, u16 dst_size);
 static u32 wl_get_ielen(struct bcm_cfg80211 *cfg);
 #ifdef MFP
-static int wl_cfg80211_get_rsn_capa(bcm_tlv_t *wpa2ie, u8* capa);
+static s32 wl_cfg80211_get_mfp_mode(const u8 *ie, size_t ie_len);
 #endif
 
 #ifdef WL11U
@@ -3421,40 +3424,51 @@ static s32 wl_cfg80211_leave_ibss(struct wiphy *wiphy, struct net_device *dev)
 	return err;
 }
 #ifdef MFP
-static int wl_cfg80211_get_rsn_capa(bcm_tlv_t *wpa2ie, u8* capa)
+#define WL_MFP_NONE		0
+#define WL_MFP_CAPABLE		1
+#define WL_MFP_REQUIRED		2
+
+/*
+ * Derive the 802.11w mode from the RSN IE supplied by the supplicant.
+ * Same semantics as brcmfmac: 0 - none, 1 - capable, 2 - required.
+ */
+static s32 wl_cfg80211_get_mfp_mode(const u8 *ie, size_t ie_len)
 {
-	u16 suite_count;
-	wpa_suite_mcast_t *mcast;
-	wpa_suite_ucast_t *ucast;
-	u16 len;
-	wpa_suite_auth_key_mgmt_t *mgmt;
+	bcm_tlv_t *rsn;
+	const u8 *d;
+	u32 len, off, count;
+	u8 cap;
 
-	if (!wpa2ie)
-		return -1;
+	if (!ie || !ie_len)
+		return WL_MFP_NONE;
+	rsn = bcm_parse_tlvs((u8 *)ie, ie_len, DOT11_MNG_RSN_ID);
+	if (!rsn)
+		return WL_MFP_NONE;
 
-	len = wpa2ie->len;
-	mcast = (wpa_suite_mcast_t *)&wpa2ie->data[WPA2_VERSION_LEN];
-	if ((len -= WPA_SUITE_LEN) <= 0)
-		return BCME_BADLEN;
-	ucast = (wpa_suite_ucast_t *)&mcast[1];
-	suite_count = ltoh16_ua(&ucast->count);
-	if ((suite_count > NL80211_MAX_NR_CIPHER_SUITES) ||
-		(len -= (WPA_IE_SUITE_COUNT_LEN +
-		(WPA_SUITE_LEN * suite_count))) <= 0)
-		return BCME_BADLEN;
+	d = rsn->data;
+	len = rsn->len;
+	/* version and group cipher suite */
+	off = 2 + 4;
+	/* pairwise cipher suites */
+	if (off + 2 > len)
+		return WL_MFP_NONE;
+	count = d[off] | (d[off + 1] << 8);
+	off += 2 + count * 4;
+	/* AKM suites */
+	if (off + 2 > len)
+		return WL_MFP_NONE;
+	count = d[off] | (d[off + 1] << 8);
+	off += 2 + count * 4;
+	/* RSN capabilities */
+	if (off + 2 > len)
+		return WL_MFP_NONE;
+	cap = d[off];
 
-	mgmt = (wpa_suite_auth_key_mgmt_t *)&ucast->list[suite_count];
-	suite_count = ltoh16_ua(&mgmt->count);
-
-	if ((suite_count > NL80211_MAX_NR_CIPHER_SUITES) ||
-		(len -= (WPA_IE_SUITE_COUNT_LEN +
-		(WPA_SUITE_LEN * suite_count))) >= RSN_CAP_LEN) {
-		capa[0] = *(u8 *)&mgmt->list[suite_count];
-		capa[1] = *((u8 *)&mgmt->list[suite_count] + 1);
-	} else
-		return BCME_BADLEN;
-
-	return 0;
+	if (cap & RSN_CAP_MFPR)
+		return WL_MFP_REQUIRED;
+	if (cap & RSN_CAP_MFPC)
+		return WL_MFP_CAPABLE;
+	return WL_MFP_NONE;
 }
 #endif /* MFP */
 
@@ -3547,11 +3561,6 @@ wl_set_set_cipher(struct net_device *dev, struct cfg80211_connect_params *sme)
 	s32 gval = 0;
 	s32 err = 0;
 	s32 wsec_val = 0;
-#ifdef MFP
-	s32 mfp = 0;
-	bcm_tlv_t *wpa2_ie;
-	u8 rsn_cap[2];
-#endif /* MFP */
 
 	s32 bssidx;
 	if (wl_cfgp2p_find_idx(cfg, dev, &bssidx) != BCME_OK) {
@@ -3611,41 +3620,6 @@ wl_set_set_cipher(struct net_device *dev, struct cfg80211_connect_params *sme)
 	} else {
 			WL_DBG((" NO, is_wps_conn, Set pval | gval to WSEC"));
 			wsec_val = pval | gval;
-#ifdef MFP
-			if (pval == AES_ENABLED) {
-				if (((wpa2_ie = bcm_parse_tlvs((u8 *)sme->ie, sme->ie_len,
-					DOT11_MNG_RSN_ID)) != NULL) &&
-					(wl_cfg80211_get_rsn_capa(wpa2_ie, rsn_cap) == 0)) {
-
-					if (rsn_cap[0] & RSN_CAP_MFPC) {
-						/* MFP Capability advertised by supplicant. Check
-						 * whether MFP is supported in the firmware
-						 */
-						if ((err = wldev_iovar_getint_bsscfg(dev,
-								"mfp", &mfp, bssidx)) < 0) {
-							WL_ERR(("Get MFP failed! "
-								"Check MFP support in FW \n"));
-							return -1;
-						}
-
-						if ((sme->crypto.n_akm_suites == 1) &&
-							((sme->crypto.akm_suites[0] ==
-							WL_AKM_SUITE_MFP_PSK) ||
-							(sme->crypto.akm_suites[0] ==
-							WL_AKM_SUITE_MFP_1X))) {
-							wsec_val |= MFP_SHA256;
-						} else if (sme->crypto.n_akm_suites > 1) {
-							WL_ERR(("Multiple AKM Specified \n"));
-							return -EINVAL;
-						}
-
-						wsec_val |= MFP_CAPABLE;
-						if (rsn_cap[0] & RSN_CAP_MFPR)
-							wsec_val |= MFP_REQUIRED;
-					}
-				}
-			}
-#endif /* MFP */
 
 			WL_DBG((" Set WSEC to fW 0x%x \n", wsec_val));
 			err = wldev_iovar_setint_bsscfg(dev, "wsec",
@@ -3704,10 +3678,10 @@ wl_set_key_mgmt(struct net_device *dev, struct cfg80211_connect_params *sme)
 				break;
 #ifdef MFP
 			case WL_AKM_SUITE_MFP_1X:
-				val = WPA2_AUTH_UNSPECIFIED;
+				val = WL_WPA2_AUTH_1X_SHA256;
 				break;
 			case WL_AKM_SUITE_MFP_PSK:
-				val = WPA2_AUTH_PSK;
+				val = WL_WPA2_AUTH_PSK_SHA256;
 				break;
 #endif
 			case WLAN_AKM_SUITE_PSK:
@@ -3719,6 +3693,18 @@ wl_set_key_mgmt(struct net_device *dev, struct cfg80211_connect_params *sme)
 				return -EINVAL;
 			}
 		}
+#ifdef MFP
+		if (dev == bcmcfg_to_prmry_ndev(cfg)) {
+			s32 mfp = wl_cfg80211_get_mfp_mode(sme->ie, sme->ie_len);
+
+			err = wldev_iovar_setint_bsscfg(dev, "mfp", mfp, bssidx);
+			WL_ERR(("MFP mode %d, wpa_auth 0x%x, err %d\n", mfp, val, err));
+			/* Never go on unprotected if protection was negotiated */
+			if (err && (mfp != WL_MFP_NONE))
+				return err;
+			err = 0;
+		}
+#endif /* MFP */
 		WL_DBG(("setting wpa_auth to %d\n", val));
 
 		err = wldev_iovar_setint_bsscfg(dev, "wpa_auth", val, bssidx);
@@ -4606,7 +4592,7 @@ wl_cfg80211_del_key(struct wiphy *wiphy, struct net_device *dev,
 	}
 	WL_DBG(("Enter\n"));
 
-#ifndef IEEE80211W
+#if !defined(IEEE80211W) && !defined(MFP)
 	if ((key_idx >= DOT11_MAX_DEFAULT_KEYS) && (key_idx < DOT11_MAX_DEFAULT_KEYS+2))
 		return -EINVAL;
 #endif
@@ -4713,8 +4699,13 @@ static s32
 wl_cfg80211_config_default_mgmt_key(struct wiphy *wiphy,
 	struct net_device *dev, u8 key_idx)
 {
+#ifdef MFP
+	/* the firmware picks the IGTK by its key index */
+	return 0;
+#else
 	WL_INFORM(("Not supported\n"));
 	return -EOPNOTSUPP;
+#endif /* MFP */
 }
 
 static s32

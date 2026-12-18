@@ -141,6 +141,10 @@ ifneq ($(filter y, $(CONFIG_BCM4356) $(CONFIG_BCM4358)),)
   DHDCFLAGS += -DNDO_CONFIG_SUPPORT
 endif
 
+ifneq ($(CONFIG_BCM4339),)
+  DHDCFLAGS += -DMFP
+endif
+
 ifneq ($(CONFIG_BCM4354),)
   DHDCFLAGS += -DSOMC_MIMO
 endif
