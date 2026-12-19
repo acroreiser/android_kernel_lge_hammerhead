@@ -512,6 +512,9 @@ wl_cfg80211_add_iw_ie(struct bcm_cfg80211 *cfg, struct net_device *ndev, s32 bss
 static s32 wl_setup_wiphy(struct wireless_dev *wdev, struct device *dev, void *data);
 static void wl_sae_stop(void);
 static bool wl_sae_active(void);
+static void wl_rejoin_cancel(void);
+static void wl_rejoin_save(struct bcm_cfg80211 *cfg, struct net_device *dev,
+	const void *params, u32 len);
 static void wl_free_wdev(struct bcm_cfg80211 *cfg);
 #ifdef CONFIG_CFG80211_INTERNAL_REGDB
 static void
@@ -4121,6 +4124,7 @@ wl_cfg80211_do_connect(struct wiphy *wiphy, struct net_device *dev,
 		WL_ERR(("Find p2p index from dev(%p) failed\n", dev));
 		return BCME_ERROR;
 	}
+	wl_rejoin_save(cfg, dev, ext_join_params, join_params_size);
 	err = wldev_iovar_setbuf_bsscfg(dev, "join", ext_join_params, join_params_size,
 		cfg->ioctl_buf, WLC_IOCTL_MAXLEN, bssidx, &cfg->ioctl_buf_sync);
 
@@ -4183,6 +4187,115 @@ exit:
 }
 
 /*
+ * 802.11w: an AP that still holds an old association of ours (the goodbye frame
+ * got lost) refuses a new one with status 30 and a comeback time, and checks
+ * the old one meanwhile. The firmware just gives up, so repeat the join here.
+ * The same goes for a join that fails because the AP acknowledged nothing: the
+ * firmware spends all its tries within a few ms, too short for a busy channel.
+ */
+#define WL_REJOIN_STATUS	30	/* association rejected temporarily */
+#define WL_REJOIN_MAX		10
+#define WL_REJOIN_DEFAULT_MS	1000
+#define WL_REJOIN_LIMIT_MS	3000
+#define WL_REJOIN_NO_ACK_MS	200
+#define WL_REJOIN_TIE		56	/* timeout interval element */
+#define WL_REJOIN_TIE_COMEBACK	3
+
+static struct {
+	struct delayed_work work;
+	struct bcm_cfg80211 *cfg;
+	struct net_device *dev;
+	bool again;
+	u32 tries;
+	u32 delay_ms;
+	u32 len;
+	u8 params[WL_EXTJOIN_PARAMS_FIXED_SIZE + 64 * sizeof(chanspec_t)];
+} wl_rejoin;
+
+static void wl_rejoin_work(struct work_struct *work)
+{
+	struct bcm_cfg80211 *cfg = wl_rejoin.cfg;
+	struct net_device *dev = wl_rejoin.dev;
+	s32 bssidx, err = BCME_ERROR;
+
+	if (!wl_get_drv_status(cfg, CONNECTING, dev) ||
+		wl_get_drv_status(cfg, DISCONNECTING, dev))
+		return;
+	if (wl_cfgp2p_find_idx(cfg, dev, &bssidx) == BCME_OK)
+		err = wldev_iovar_setbuf_bsscfg(dev, "join", wl_rejoin.params, wl_rejoin.len,
+			cfg->ioctl_buf, WLC_IOCTL_MAXLEN, bssidx, &cfg->ioctl_buf_sync);
+	WL_ERR(("join again, try %d, err %d\n", wl_rejoin.tries, err));
+	if (err)
+		wl_send_event(dev, WLC_E_SET_SSID, WLC_E_STATUS_FAIL, 0);
+}
+
+static void wl_rejoin_cancel(void)
+{
+	cancel_delayed_work_sync(&wl_rejoin.work);
+	wl_rejoin.again = false;
+	wl_rejoin.len = 0;
+}
+
+static void wl_rejoin_save(struct bcm_cfg80211 *cfg, struct net_device *dev,
+	const void *params, u32 len)
+{
+	if (dev != bcmcfg_to_prmry_ndev(cfg))
+		return;
+	wl_rejoin_cancel();
+	wl_rejoin.tries = 0;
+	if (len > sizeof(wl_rejoin.params))
+		return;
+	wl_rejoin.cfg = cfg;
+	wl_rejoin.dev = dev;
+	memcpy(wl_rejoin.params, params, len);
+	wl_rejoin.len = len;
+}
+
+/* Remember why an authentication or association failed */
+static void wl_rejoin_event(struct net_device *dev, const wl_event_msg_t *e,
+	const void *data)
+{
+	const u8 *resp = data;
+	u32 len = ntoh32(e->datalen), status = ntoh32(e->status), ms;
+	const bcm_tlv_t *tie;
+
+	if (!wl_rejoin.len || dev != wl_rejoin.dev || status == WLC_E_STATUS_UNSOLICITED)
+		return;
+	if (status == WLC_E_STATUS_NO_ACK) {
+		wl_rejoin.again = true;
+		wl_rejoin.delay_ms = WL_REJOIN_NO_ACK_MS;
+		return;
+	}
+	wl_rejoin.again = ntoh32(e->event_type) == WLC_E_ASSOC &&
+		status == WLC_E_STATUS_FAIL && ntoh32(e->reason) == WL_REJOIN_STATUS;
+	if (!wl_rejoin.again)
+		return;
+	wl_rejoin.delay_ms = WL_REJOIN_DEFAULT_MS;
+	if (!resp || len <= DOT11_ASSOC_RESP_FIXED_LEN)
+		return;
+	tie = bcm_parse_tlvs((void *)(resp + DOT11_ASSOC_RESP_FIXED_LEN),
+		len - DOT11_ASSOC_RESP_FIXED_LEN, WL_REJOIN_TIE);
+	if (tie && tie->len == 5 && tie->data[0] == WL_REJOIN_TIE_COMEBACK) {
+		ms = get_unaligned_le32(&tie->data[1]);		/* in units of 1024 us */
+		if (ms < WL_REJOIN_LIMIT_MS)
+			wl_rejoin.delay_ms = ms + ms / 32 + 20;
+	}
+}
+
+/* The join failed. True if it will be repeated, so there is no result yet */
+static bool wl_rejoin_schedule(struct net_device *dev)
+{
+	if (!wl_rejoin.again || !wl_rejoin.len || dev != wl_rejoin.dev ||
+		wl_rejoin.tries >= WL_REJOIN_MAX)
+		return false;
+	wl_rejoin.again = false;
+	wl_rejoin.tries++;
+	WL_ERR(("join failed for now, again in %d ms\n", wl_rejoin.delay_ms));
+	schedule_delayed_work(&wl_rejoin.work, msecs_to_jiffies(wl_rejoin.delay_ms));
+	return true;
+}
+
+/*
  * SAE (WPA3-Personal) through external authentication
  *
  * The firmware knows nothing about SAE, so user space runs the exchange. A
@@ -4194,7 +4307,7 @@ exit:
 #define WL_SAE_POLL_MS		10
 #define WL_SAE_TIMEOUT_MS	4000
 #define WL_SAE_RETRY_MS		300
-#define WL_SAE_MAX_TX		4
+#define WL_SAE_MAX_TX		10
 #define WL_SAE_DWELL_MS		120
 #define WL_SAE_IE_MAX		512
 #define WL_SAE_PLCP_LEN		6
@@ -4664,6 +4777,8 @@ wl_cfg80211_connect(struct wiphy *wiphy, struct net_device *dev,
 		sme->crypto.akm_suites[0] == WLAN_AKM_SUITE_SAE;
 
 	RETURN_EIO_IF_NOT_UP(cfg);
+	if (dev == bcmcfg_to_prmry_ndev(cfg))
+		wl_rejoin_cancel();
 	if (!wl_sae)
 		return is_sae ? -EOPNOTSUPP : wl_cfg80211_do_connect(wiphy, dev, sme);
 	wl_sae_stop();
@@ -4721,6 +4836,8 @@ wl_cfg80211_disconnect(struct wiphy *wiphy, struct net_device *dev,
 	WL_ERR(("Reason %d\n", reason_code));
 	RETURN_EIO_IF_NOT_UP(cfg);
 	wl_sae_stop();
+	if (dev == bcmcfg_to_prmry_ndev(cfg))
+		wl_rejoin_cancel();
 	act = *(bool *) wl_read_prof(cfg, dev, WL_PROF_ACT);
 	curbssid = wl_read_prof(cfg, dev, WL_PROF_BSSID);
 
@@ -9214,6 +9331,15 @@ wl_notify_connect_status(struct bcm_cfg80211 *cfg, bcm_struct_cfgdev *cfgdev,
 			ntoh32(e->event_type), ntoh32(e->status), ndev));
 		if (event == WLC_E_ASSOC || event == WLC_E_AUTH) {
 			wl_get_auth_assoc_status(cfg, ndev, e);
+			wl_rejoin_event(ndev, e, data);
+			return 0;
+		}
+		if (event == WLC_E_DEAUTH && wl_get_drv_status(cfg, CONNECTING, ndev) &&
+			ntoh32(e->reason) == DOT11_RC_INVAL_CLASS_3) {
+			/*
+			 * Sent by our own firmware: the AP has frames left for an old
+			 * association. Says nothing about the join going on.
+			 */
 			return 0;
 		}
 		if (wl_is_linkup(cfg, e, ndev)) {
@@ -9306,8 +9432,11 @@ wl_notify_connect_status(struct bcm_cfg80211 *cfg, bcm_struct_cfgdev *cfgdev,
 			if (cfg->scan_request)
 				wl_notify_escan_complete(cfg, ndev, true, true);
 			if (wl_get_drv_status(cfg, CONNECTING, ndev) &&
-				!wl_get_drv_status(cfg, DISCONNECTING, ndev))
+				!wl_get_drv_status(cfg, DISCONNECTING, ndev)) {
+				if (wl_rejoin_schedule(ndev))
+					return 0;
 				wl_bss_connect_done(cfg, ndev, e, data, false);
+			}
 			wl_clr_drv_status(cfg, DISCONNECTING, ndev);
 			wl_clr_drv_status(cfg, CONNECTING, ndev);
 		} else {
@@ -11564,6 +11693,7 @@ static s32 wl_init_priv(struct bcm_cfg80211 *cfg)
 	mutex_init(&cfg->usr_sync);
 	mutex_init(&cfg->event_sync);
 	mutex_init(&cfg->scan_complete);
+	INIT_DELAYED_WORK(&wl_rejoin.work, wl_rejoin_work);
 	wl_sae_init(cfg);
 	err = wl_init_scan(cfg);
 	if (err)
@@ -11579,6 +11709,7 @@ static s32 wl_init_priv(struct bcm_cfg80211 *cfg)
 static void wl_deinit_priv(struct bcm_cfg80211 *cfg)
 {
 	DNGL_FUNC(dhd_cfg80211_deinit, (cfg));
+	wl_rejoin_cancel();
 	wl_sae_deinit();
 	wl_destroy_event_handler(cfg);
 	wl_flush_eq(cfg);
@@ -12501,6 +12632,7 @@ static s32 __wl_cfg80211_down(struct bcm_cfg80211 *cfg)
 #endif /* PROP_TXSTATUS_VSDB */
 	WL_DBG(("In\n"));
 	wl_sae_stop();
+	wl_rejoin_cancel();
 	if (wl_sae)
 		wl_sae->roam_changed = false;	/* the firmware starts afresh */
 	/* Delete pm_enable_work */
