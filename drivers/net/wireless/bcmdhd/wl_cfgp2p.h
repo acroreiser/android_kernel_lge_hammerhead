@@ -25,6 +25,10 @@
  */
 #ifndef _wl_cfgp2p_h_
 #define _wl_cfgp2p_h_
+
+/* Another address for P2P, also if the primary one is locally administered */
+#define WL_P2P_DERIVE_MAC(octet) \
+	((octet)[0] = ((octet)[0] & 0x02) ? (octet)[0] ^ 0x04 : (octet)[0] | 0x02)
 #include <proto/802.11.h>
 #include <proto/p2p.h>
 

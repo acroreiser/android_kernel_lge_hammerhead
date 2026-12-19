@@ -1885,7 +1885,7 @@ wl_cfgp2p_generate_bss_mac(struct ether_addr *primary_addr,
 	 * primary MAC address with the locally administered bit set.
 	 */
 	memcpy(out_dev_addr, primary_addr, sizeof(*out_dev_addr));
-	out_dev_addr->octet[0] |= 0x02;
+	WL_P2P_DERIVE_MAC(out_dev_addr->octet);
 
 	/* Generate the P2P Interface Address.  If the discovery and connection
 	 * BSSCFGs need to simultaneously co-exist, then this address must be

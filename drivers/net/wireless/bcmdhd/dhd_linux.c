@@ -2309,6 +2309,12 @@ done:
 	dhd_net_if_unlock_local(dhd);
 }
 
+/*
+ * The address user space asked for. It changes the address while the interface
+ * is down, and then the dongle loses power, so it is applied at the next start.
+ */
+static struct ether_addr dhd_user_mac;
+
 static int
 dhd_set_mac_address(struct net_device *dev, void *addr)
 {
@@ -2324,6 +2330,16 @@ dhd_set_mac_address(struct net_device *dev, void *addr)
 		return -1;
 
 	dhdif = dhd->iflist[ifidx];
+
+	if (ifidx == 0) {
+		if (!is_valid_ether_addr(sa->sa_data))
+			return -EADDRNOTAVAIL;
+		memcpy(dhd_user_mac.octet, sa->sa_data, ETHER_ADDR_LEN);
+		if (!dhd->pub.up) {
+			memcpy(dev->dev_addr, sa->sa_data, ETHER_ADDR_LEN);
+			return 0;
+		}
+	}
 
 	dhd_net_if_lock_local(dhd);
 	memcpy(dhdif->mac_addr, sa->sa_data, ETHER_ADDR_LEN);
@@ -5693,6 +5709,11 @@ dhd_preinit_ioctls(dhd_pub_t *dhd)
 #ifdef GET_CUSTOM_MAC_ENABLE
 	ret = wifi_platform_get_mac_addr(dhd->info->adapter, ea_addr.octet);
 	if (!ret) {
+		if (dhd->info->iflist[0] && dhd->info->iflist[0]->net)
+			memcpy(dhd->info->iflist[0]->net->perm_addr, ea_addr.octet,
+				ETHER_ADDR_LEN);
+		if (!ETHER_ISNULLADDR(dhd_user_mac.octet))
+			memcpy(ea_addr.octet, dhd_user_mac.octet, ETHER_ADDR_LEN);
 		memset(buf, 0, sizeof(buf));
 		bcm_mkiovar("cur_etheraddr", (void *)&ea_addr, ETHER_ADDR_LEN, buf, sizeof(buf));
 		ret = dhd_wl_ioctl_cmd(dhd, WLC_SET_VAR, buf, sizeof(buf), TRUE, 0);
