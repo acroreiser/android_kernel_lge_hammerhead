@@ -258,7 +258,7 @@ static int erofs_fill_inode(struct inode *inode, int isdir)
 		err = erofs_fill_symlink(inode, page_address(page), ofs);
 		if (err)
 			goto out_unlock;
-		inode_nohighmem(inode);
+		mapping_set_gfp_mask(inode->i_mapping, GFP_USER);
 		break;
 	case S_IFCHR:
 	case S_IFBLK:

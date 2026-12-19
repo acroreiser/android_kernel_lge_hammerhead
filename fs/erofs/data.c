@@ -8,6 +8,20 @@
 
 #include <trace/events/erofs.h>
 
+#define bio_for_each_segment_all(bvl, bio, i)				\
+	for (i = 0, bvl = (bio)->bi_io_vec; i < (bio)->bi_vcnt; i++, bvl++)
+
+/**
+ * list_last_entry - get the last element from a list
+ * @ptr:	the list head to take the element from.
+ * @type:	the type of the struct this is embedded in.
+ * @member:	the name of the list_struct within the struct.
+ *
+ * Note, that list is expected to be not empty.
+ */
+#define list_last_entry(ptr, type, member) \
+	list_entry((ptr)->prev, type, member)
+
 static void erofs_readendio(struct bio *bio, int err)
 {
 	int i;
@@ -205,7 +219,7 @@ submit_bio_retry:
 
 		bio->bi_end_io = erofs_readendio;
 		bio->bi_bdev = sb->s_bdev;
-		bio->bi_iter.bi_sector = (sector_t)blknr <<
+		bio->bi_sector = (sector_t)blknr <<
 			LOG_SECTORS_PER_BLOCK;
 	}
 
@@ -217,7 +231,7 @@ submit_bio_retry:
 	*last_block = current_block;
 
 	/* shift in advance in case of it followed by too many gaps */
-	if (bio->bi_iter.bi_size >= bio->bi_max_vecs * PAGE_SIZE) {
+	if (bio->bi_size >= bio->bi_max_vecs * PAGE_SIZE) {
 		/* err should reassign to 0 after submitting */
 		err = 0;
 		goto submit_bio_out;

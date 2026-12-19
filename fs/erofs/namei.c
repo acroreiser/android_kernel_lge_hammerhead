@@ -201,7 +201,10 @@ int erofs_namei(struct inode *dir,
 	kunmap_atomic(data);
 	put_page(page);
 
-	return PTR_ERR_OR_ZERO(de);
+	if (IS_ERR(de))
+		return PTR_ERR(de);
+	else
+		return 0;
 }
 
 /* NOTE: i_mutex is already held by vfs */

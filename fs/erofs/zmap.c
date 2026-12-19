@@ -24,6 +24,12 @@ int z_erofs_fill_inode(struct inode *inode)
 	return 0;
 }
 
+static int erofs_bit_wait(void *word)
+{
+	schedule();
+	return 0;
+}
+
 static int z_erofs_fill_inode_lazy(struct inode *inode)
 {
 	struct erofs_inode *const vi = EROFS_I(inode);
@@ -43,7 +49,8 @@ static int z_erofs_fill_inode_lazy(struct inode *inode)
 		return 0;
 	}
 
-	if (wait_on_bit_lock(&vi->flags, EROFS_I_BL_Z_BIT, TASK_KILLABLE))
+	if (wait_on_bit_lock(&vi->flags, EROFS_I_BL_Z_BIT,
+			     erofs_bit_wait, TASK_KILLABLE))
 		return -ERESTARTSYS;
 
 	err = 0;

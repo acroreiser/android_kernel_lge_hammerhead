@@ -35,6 +35,12 @@ static inline void xattr_iter_end_final(struct xattr_iter *it)
 	xattr_iter_end(it, true);
 }
 
+static int erofs_bit_wait(void *word)
+{
+	schedule();
+	return 0;
+}
+
 static int init_inode_xattrs(struct inode *inode)
 {
 	struct erofs_inode *const vi = EROFS_I(inode);
@@ -56,7 +62,8 @@ static int init_inode_xattrs(struct inode *inode)
 		return 0;
 	}
 
-	if (wait_on_bit_lock(&vi->flags, EROFS_I_BL_XATTR_BIT, TASK_KILLABLE))
+	if (wait_on_bit_lock(&vi->flags, EROFS_I_BL_XATTR_BIT,
+			     erofs_bit_wait, TASK_KILLABLE))
 		return -ERESTARTSYS;
 
 	/* someone has initialized xattrs for us? */

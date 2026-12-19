@@ -285,15 +285,23 @@ static unsigned long erofs_shrink_scan(struct shrinker *shrink,
 	return freed;
 }
 
+static int erofs_shrink(struct shrinker *shrink, struct shrink_control *sc)
+{
+	if (sc->nr_to_scan)
+		erofs_shrink_scan(shrink, sc);
+
+	return min_t(unsigned long, erofs_shrink_count(shrink, sc), INT_MAX);
+}
+
 static struct shrinker erofs_shrinker_info = {
-	.scan_objects = erofs_shrink_scan,
-	.count_objects = erofs_shrink_count,
+	.shrink = erofs_shrink,
 	.seeks = DEFAULT_SEEKS,
 };
 
 int __init erofs_init_shrinker(void)
 {
-	return register_shrinker(&erofs_shrinker_info);
+	register_shrinker(&erofs_shrinker_info);
+	return 0;
 }
 
 void erofs_exit_shrinker(void)

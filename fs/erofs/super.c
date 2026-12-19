@@ -503,9 +503,15 @@ static void erofs_managed_cache_invalidatepage(struct page *page,
 			cond_resched();
 }
 
+static void erofs_managed_cache_invalidatepage_compat(struct page *page,
+						      unsigned long offset)
+{
+	erofs_managed_cache_invalidatepage(page, offset, PAGE_SIZE - offset);
+}
+
 static const struct address_space_operations managed_cache_aops = {
 	.releasepage = erofs_managed_cache_releasepage,
-	.invalidatepage = erofs_managed_cache_invalidatepage,
+	.invalidatepage = erofs_managed_cache_invalidatepage_compat,
 };
 
 static int erofs_init_managed_cache(struct super_block *sb)

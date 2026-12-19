@@ -5,6 +5,19 @@
  */
 #include "internal.h"
 
+struct dir_context {
+	filldir_t actor;
+	void *dirent;
+	loff_t pos;
+};
+
+static inline bool dir_emit(struct dir_context *ctx,
+			    const char *name, int namelen,
+			    u64 ino, unsigned type)
+{
+	return ctx->actor(ctx->dirent, name, namelen, ctx->pos, ino, type) == 0;
+}
+
 static const unsigned char erofs_filetype_table[EROFS_FT_MAX] = {
 	[EROFS_FT_UNKNOWN]	= DT_UNKNOWN,
 	[EROFS_FT_REG_FILE]	= DT_REG,
@@ -147,8 +160,21 @@ skip_this:
 	return err < 0 ? err : 0;
 }
 
+static int erofs_readdir_compat(struct file *f, void *dirent, filldir_t filldir)
+{
+	struct dir_context ctx = {
+		.actor = filldir,
+		.dirent = dirent,
+		.pos = f->f_pos,
+	};
+	int err = erofs_readdir(f, &ctx);
+
+	f->f_pos = ctx.pos;
+	return err;
+}
+
 const struct file_operations erofs_dir_fops = {
 	.llseek		= generic_file_llseek,
 	.read		= generic_read_dir,
-	.iterate	= erofs_readdir,
+	.readdir	= erofs_readdir_compat,
 };

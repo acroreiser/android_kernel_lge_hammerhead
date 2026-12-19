@@ -12,6 +12,9 @@
 #endif
 #include <trace/events/erofs.h>
 
+#define bio_for_each_segment_all(bvl, bio, i)				\
+	for (i = 0, bvl = (bio)->bi_io_vec; i < (bio)->bi_vcnt; i++, bvl++)
+
 /*
  * since pclustersize is variable for big pcluster feature, introduce slab
  * pools implementation for different pcluster sizes.
@@ -1484,7 +1487,7 @@ submit_bio_retry:
 
 				bio->bi_end_io = z_erofs_decompressqueue_endio;
 				bio->bi_bdev = sb->s_bdev;
-				bio->bi_iter.bi_sector = (sector_t)cur <<
+				bio->bi_sector = (sector_t)cur <<
 					LOG_SECTORS_PER_BLOCK;
 				bio->bi_private = bi_private;
 				++nr_bios;
