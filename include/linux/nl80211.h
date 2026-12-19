@@ -667,6 +667,10 @@
  *	QoS mapping is relevant for IP packets, it is only valid during an
  *	association. This is cleared on disassociation and AP restart.
  *
+ * @NL80211_CMD_EXTERNAL_AUTH: The driver asks user space to authenticate
+ *	(e.g. SAE), user space answers with the resulting status and possibly
+ *	with the PMKID. Only a subset of the upstream interface.
+ *
  * @NL80211_CMD_MAX: highest used command number
  * @__NL80211_CMD_AFTER_LAST: internal use
  */
@@ -838,6 +842,9 @@ enum nl80211_commands {
 	NL80211_CMD_VENDOR,
 
 	NL80211_CMD_SET_QOS_MAP,
+
+	/* backported, with its upstream number */
+	NL80211_CMD_EXTERNAL_AUTH = 127,
 
 	/* add new commands above here */
 
@@ -1515,6 +1522,11 @@ enum nl80211_commands {
  *	data is in the format defined for the payload of the QoS Map Set element
  *	in IEEE Std 802.11-2012, 8.4.2.97.
  *
+ * @NL80211_ATTR_MAC_HINT: suggested BSSID for a connection
+ * @NL80211_ATTR_WIPHY_FREQ_HINT: suggested frequency for a connection
+ * @NL80211_ATTR_BSSID: BSSID of the AP for external authentication
+ * @NL80211_ATTR_EXTERNAL_AUTH_ACTION: see &enum nl80211_external_auth_action
+ *
  * @NL80211_ATTR_MAX: highest attribute number currently defined
  * @__NL80211_ATTR_AFTER_LAST: internal use
  */
@@ -1842,6 +1854,13 @@ enum nl80211_attrs {
 	NL80211_ATTR_VENDOR_EVENTS,
 
 	NL80211_ATTR_QOS_MAP,
+
+	NL80211_ATTR_MAC_HINT,
+	NL80211_ATTR_WIPHY_FREQ_HINT,
+
+	/* backported, with their upstream numbers */
+	NL80211_ATTR_BSSID = 245,
+	NL80211_ATTR_EXTERNAL_AUTH_ACTION = 260,
 
 	/* add attributes here, update the policy in nl80211.c */
 
@@ -2743,6 +2762,7 @@ enum nl80211_auth_type {
 	NL80211_AUTHTYPE_SHARED_KEY,
 	NL80211_AUTHTYPE_FT,
 	NL80211_AUTHTYPE_NETWORK_EAP,
+	NL80211_AUTHTYPE_SAE,
 
 	/* keep last */
 	__NL80211_AUTHTYPE_NUM,
@@ -2778,6 +2798,7 @@ enum nl80211_mfp {
 enum nl80211_wpa_versions {
 	NL80211_WPA_VERSION_1 = 1 << 0,
 	NL80211_WPA_VERSION_2 = 1 << 1,
+	NL80211_WPA_VERSION_3 = 1 << 2,
 };
 
 /**
@@ -3243,6 +3264,13 @@ enum nl80211_feature_flags {
 	NL80211_FEATURE_SK_TX_STATUS	= 1 << 0,
 	NL80211_FEATURE_HT_IBSS		= 1 << 1,
 	NL80211_FEATURE_INACTIVITY_TIMER = 1 << 2,
+	/* SAE, for a driver with its own SME through external authentication */
+	NL80211_FEATURE_SAE		= 1 << 5,
+};
+
+enum nl80211_external_auth_action {
+	NL80211_EXTERNAL_AUTH_START,
+	NL80211_EXTERNAL_AUTH_ABORT,
 };
 
 /**

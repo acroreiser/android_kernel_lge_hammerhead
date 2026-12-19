@@ -1278,6 +1278,8 @@ struct cfg80211_ibss_params {
 struct cfg80211_connect_params {
 	struct ieee80211_channel *channel;
 	u8 *bssid;
+	struct ieee80211_channel *channel_hint;
+	u8 *bssid_hint;
 	u8 *ssid;
 	size_t ssid_len;
 	enum nl80211_auth_type auth_type;
@@ -1292,6 +1294,24 @@ struct cfg80211_connect_params {
 	int bg_scan_period;
 	struct ieee80211_ht_cap ht_capa;
 	struct ieee80211_ht_cap ht_capa_mask;
+};
+
+/**
+ * struct cfg80211_external_auth_params - external authentication
+ * @action: what user space shall do (request only)
+ * @bssid: the AP
+ * @ssid: the network
+ * @key_mgmt_suite: AKM suite (request only)
+ * @status: result (answer from user space only)
+ * @pmkid: PMKID of the new PMK, or %NULL (answer from user space only)
+ */
+struct cfg80211_external_auth_params {
+	enum nl80211_external_auth_action action;
+	u8 bssid[ETH_ALEN];
+	struct cfg80211_ssid ssid;
+	u32 key_mgmt_suite;
+	u16 status;
+	const u8 *pmkid;
 };
 
 /**
@@ -1776,6 +1796,9 @@ struct cfg80211_ops {
 			     u16 status_code, const u8 *buf, size_t len);
 	int	(*tdls_oper)(struct wiphy *wiphy, struct net_device *dev,
 			     u8 *peer, enum nl80211_tdls_operation oper);
+
+	int	(*external_auth)(struct wiphy *wiphy, struct net_device *dev,
+				 struct cfg80211_external_auth_params *params);
 
 	int	(*probe_client)(struct wiphy *wiphy, struct net_device *dev,
 				const u8 *peer, u64 *cookie);
@@ -2438,6 +2461,10 @@ struct wireless_dev {
 	int beacon_interval;
 
 	u32 ap_unexpected_nlpid;
+
+	/* external authentication: who asked to connect, and where the AP is */
+	u32 conn_owner_nlpid;
+	struct ieee80211_channel *ext_auth_chan;
 
 #ifdef CONFIG_CFG80211_WEXT
 	/* wext data */
@@ -3477,6 +3504,18 @@ void cfg80211_new_sta(struct net_device *dev, const u8 *mac_addr,
  * @gfp: allocation flags
  */
 void cfg80211_del_sta(struct net_device *dev, const u8 *mac_addr, gfp_t gfp);
+
+/**
+ * cfg80211_external_auth_request - ask user space to authenticate
+ * @dev: the device that is connecting
+ * @params: the AP and the AKM suite
+ * @gfp: context flags
+ *
+ * The request goes to the socket that asked for the connection.
+ */
+int cfg80211_external_auth_request(struct net_device *dev,
+				   struct cfg80211_external_auth_params *params,
+				   gfp_t gfp);
 
 /**
  * cfg80211_rx_mgmt - notification of received, unprocessed management frame
