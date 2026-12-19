@@ -6,7 +6,7 @@
  * RX hook: received authentication frames go to a ring of slots, each with a
  * 16 bit length, the PLCP header, the frame and its FCS. RXCNT counts them.
  *
- * Generated from hook.S. Everything lives in an unused area of the RAM.
+ * Generated from wl_sae_fw.S. Everything lives in an unused area of the RAM.
  */
 #ifndef _wl_sae_fw_h_
 #define _wl_sae_fw_h_
