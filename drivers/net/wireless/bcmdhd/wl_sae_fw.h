@@ -25,6 +25,10 @@
 #define WL_SAE_RX_ORIG		0x43f0e92d
 #define WL_SAE_RX_HOOK		0xbac5f7f3
 
+#define WL_SAE_AKM_SITE		0x18c948
+#define WL_SAE_AKM_ORIG		0x2a01b2d2
+#define WL_SAE_AKM_HOOK		0xbbb2f7f3
+
 static const u32 wl_sae_code[] = {
 	0x4c17b418, 0x2b016823, 0x29d0d104, 0x21b0d102,
 	0x60232302, 0xf034bc18, 0xb5f0b958, 0x8a956914,
@@ -33,6 +37,7 @@ static const u32 wl_sae_code[] = {
 	0xf8262607, 0x2dfc5b02, 0x25fcbf88, 0x3b01f814,
 	0x3b01f806, 0xd1f93d01, 0x4e033701, 0xbdf06037,
 	0x00180140, 0x00180150, 0x00180144, 0x00180200,
+	0xd1012b08, 0x22012302, 0x2a01b2d2, 0xbc46f00c,
 };
 
 #endif /* _wl_sae_fw_h_ */

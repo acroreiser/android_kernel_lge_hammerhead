@@ -1,18 +1,18 @@
 /*
  * Source of wl_sae_code[] in wl_sae_fw.h, for BCM4339 firmware 6.37.39.113.
- * The kernel build does not use this file. To assemble it by hand:
+ *
+ * If assembled by hand:
  *   arm-none-eabi-gcc -c -mcpu=cortex-r4 -mthumb wl_sae_fw.S -o h.o
- *   arm-none-eabi-ld -Ttext=0x180040 -e 0 h.o -o h.elf
- *   arm-none-eabi-objcopy -O binary h.elf code.bin
- * Then replace the two nops at origtx with a branch (b.w) to 0x1b430a, the
- * target of the instruction that the TX hook replaced.
+ *   arm-none-eabi-ld -EL -Ttext=0x180040 -e 0 h.o -o h.elf
+ *   arm-none-eabi-objcopy -O binary -j .text h.elf code.bin
  */
 	.syntax unified
 	.thumb
 	.equ FLAG, 0x180140
 	.equ RXCNT, 0x180144
 	.equ BUF, 0x180200
-	.global txhook, rxhook, origtx
+	.global txhook, rxhook, origtx, akmhook
+
 	.thumb_func
 txhook:	@ r1 = frame control. One armed action frame becomes an auth frame
 	push	{r3, r4}
@@ -26,7 +26,8 @@ txhook:	@ r1 = frame control. One armed action frame becomes an auth frame
 	movs	r3, #2
 	str	r3, [r4]
 1:	pop	{r3, r4}
-origtx:	.hword 0xbf00, 0xbf00
+origtx:	.hword 0xf034, 0xb958	@ b.w 0x1b430a (target of replaced TX instruction)
+
 	.thumb_func
 rxhook:	@ (wlc, wrxh, p, wlcif): keep received auth frames in a small ring
 	push	{r4, r5, r6, r7, lr}
@@ -59,4 +60,14 @@ rxhook:	@ (wlc, wrxh, p, wlcif): keep received auth frames in a small ring
 	ldr	r6, =RXCNT
 	str	r7, [r6]
 3:	pop	{r4, r5, r6, r7, pc}
-	.pool
+	.ltorg			@ 4 pool words at 0x1800a0..0x1800ac
+
+	.thumb_func
+akmhook: @ 0x1800b0: map SAE AKM (8) to PSK (2) when parsing Beacon RSN IE
+	cmp	r3, #8
+	bne	4f
+	movs	r3, #2
+	movs	r2, #1
+4:	uxtb	r2, r2
+	cmp	r2, #1
+	.hword 0xf00c, 0xbc46	@ b.w 0x18c94c

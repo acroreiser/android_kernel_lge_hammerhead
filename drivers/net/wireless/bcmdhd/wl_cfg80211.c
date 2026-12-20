@@ -4370,7 +4370,7 @@ static s32 wl_sae_write32(struct wl_sae *sae, u32 addr, u32 val)
 /* Patch the running firmware, but only the exact build the patch was made for */
 static s32 wl_sae_patch_fw(struct wl_sae *sae)
 {
-	u32 tx, rx;
+	u32 tx, rx, akm;
 	s32 err;
 
 	err = wl_sae_read(sae, WL_SAE_TX_SITE, sizeof(u32));
@@ -4378,12 +4378,16 @@ static s32 wl_sae_patch_fw(struct wl_sae *sae)
 	if (!err)
 		err = wl_sae_read(sae, WL_SAE_RX_SITE, sizeof(u32));
 	rx = sae->mem[0];
+	if (!err)
+		err = wl_sae_read(sae, WL_SAE_AKM_SITE, sizeof(u32));
+	akm = sae->mem[0];
 	if (err)
 		return err;
-	if (tx == WL_SAE_TX_HOOK && rx == WL_SAE_RX_HOOK)
+	if (tx == WL_SAE_TX_HOOK && rx == WL_SAE_RX_HOOK && akm == WL_SAE_AKM_HOOK)
 		return BCME_OK;
-	if (tx != WL_SAE_TX_ORIG || rx != WL_SAE_RX_ORIG) {
-		WL_ERR(("SAE: unknown firmware (%08x %08x), not supported\n", tx, rx));
+	if (tx != WL_SAE_TX_ORIG || rx != WL_SAE_RX_ORIG || akm != WL_SAE_AKM_ORIG) {
+		WL_ERR(("SAE: unknown firmware (%08x %08x %08x), not supported\n",
+			tx, rx, akm));
 		return -EOPNOTSUPP;
 	}
 	if ((err = wl_sae_write(sae, WL_SAE_CODE_ADDR, wl_sae_code, sizeof(wl_sae_code))))
@@ -4397,7 +4401,8 @@ static s32 wl_sae_patch_fw(struct wl_sae *sae)
 	if ((err = wl_sae_write32(sae, WL_SAE_FLAG_ADDR, 0)) ||
 		(err = wl_sae_write32(sae, WL_SAE_RXCNT_ADDR, 0)) ||
 		(err = wl_sae_write32(sae, WL_SAE_TX_SITE, WL_SAE_TX_HOOK)) ||
-		(err = wl_sae_write32(sae, WL_SAE_RX_SITE, WL_SAE_RX_HOOK)))
+		(err = wl_sae_write32(sae, WL_SAE_RX_SITE, WL_SAE_RX_HOOK)) ||
+		(err = wl_sae_write32(sae, WL_SAE_AKM_SITE, WL_SAE_AKM_HOOK)))
 		return err;
 	WL_ERR(("SAE: firmware patched\n"));
 	return BCME_OK;
