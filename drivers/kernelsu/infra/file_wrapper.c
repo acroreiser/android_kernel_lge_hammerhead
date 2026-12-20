@@ -438,10 +438,8 @@ static const struct dentry_operations ksu_file_wrapper_d_ops = {
 
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 8, 0)
 #define ksu_anon_inode_create_getfile_compat anon_inode_create_getfile
-#elif LINUX_VERSION_CODE >= KERNEL_VERSION(5, 16, 0)
-#define ksu_anon_inode_create_getfile_compat anon_inode_getfile_secure
 #else
-#define ksu_anon_inode_create_getfile_compat(a, b, c, d, e) anon_inode_getfile(a, b, c, d)
+#define ksu_anon_inode_create_getfile_compat anon_inode_getfile_secure
 #endif
 
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 6, 0) && LINUX_VERSION_CODE < KERNEL_VERSION(6, 7, 0) && defined(MODULE)
