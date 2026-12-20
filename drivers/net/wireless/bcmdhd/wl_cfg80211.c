@@ -4799,7 +4799,16 @@ wl_cfg80211_connect(struct wiphy *wiphy, struct net_device *dev,
 	sae_sme.auth_type = NL80211_AUTHTYPE_OPEN_SYSTEM;
 	sae_sme.crypto.wpa_versions = NL80211_WPA_VERSION_2;
 	if (wl_sae_has_pmkid(sme)) {
+		s32 err;
+
 		WL_ERR(("SAE: cached PMKID, no new authentication\n"));
+		/* The firmware is reloaded when Wi-Fi is turned on: patch it here too */
+		mutex_lock(&wl_sae->lock);
+		wl_sae->cfg = cfg;
+		err = wl_sae_patch_fw(wl_sae);
+		mutex_unlock(&wl_sae->lock);
+		if (err)
+			return err;
 		return wl_cfg80211_do_connect(wiphy, dev, &sae_sme);
 	}
 	return wl_sae_start(cfg, dev, &sae_sme);
