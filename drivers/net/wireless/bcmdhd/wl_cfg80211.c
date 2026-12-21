@@ -512,6 +512,9 @@ wl_cfg80211_add_iw_ie(struct bcm_cfg80211 *cfg, struct net_device *ndev, s32 bss
 static s32 wl_setup_wiphy(struct wireless_dev *wdev, struct device *dev, void *data);
 static void wl_sae_stop(void);
 static bool wl_sae_active(void);
+static bool wl_sae_fallback(struct bcm_cfg80211 *cfg, struct net_device *dev);
+static s32 wl_sae_start(struct bcm_cfg80211 *cfg, struct net_device *dev,
+	const struct cfg80211_connect_params *sme);
 static void wl_rejoin_cancel(void);
 static void wl_rejoin_save(struct bcm_cfg80211 *cfg, struct net_device *dev,
 	const void *params, u32 len);
@@ -4334,6 +4337,12 @@ struct wl_sae {
 	u8 bssid[ETH_ALEN];
 	u8 pmkid[WPA2_PMKID_LEN];
 	u8 ie[WL_SAE_IE_MAX];
+	/* the join with a cached PMKID, to do a full SAE if the AP refuses it */
+	bool fb_ready;
+	struct cfg80211_connect_params fb_sme;
+	u8 fb_ssid[IEEE80211_MAX_SSID_LEN];
+	u8 fb_bssid[ETH_ALEN];
+	u8 fb_ie[WL_SAE_IE_MAX];
 	wl_af_params_t af;
 	u32 mem[2 + WL_SAE_SLOT_SIZE / 4];
 };
@@ -4437,6 +4446,7 @@ static void wl_sae_stop(void)
 		return;
 	mutex_lock(&sae->lock);
 	wl_sae_finish_locked(sae);
+	sae->fb_ready = false;
 	mutex_unlock(&sae->lock);
 	cancel_delayed_work_sync(&sae->work);
 }
@@ -4617,6 +4627,65 @@ static s32 wl_sae_add_pmkid(struct wl_sae *sae)
 	rsn[1] += add;
 	sae->sme.ie_len += add;
 	return 0;
+}
+
+/* Keep the join without its PMKID, for a full SAE if the AP refuses the PMKID */
+static void wl_sae_save_fallback(struct wl_sae *sae, const struct cfg80211_connect_params *sme)
+{
+	u8 *rsn;
+	int off, n, cut;
+
+	sae->fb_ready = false;
+	if (sme->ie_len > sizeof(sae->fb_ie) || sme->ssid_len > sizeof(sae->fb_ssid))
+		return;
+	memcpy(sae->fb_ie, sme->ie, sme->ie_len);
+	rsn = (u8 *)bcm_parse_tlvs(sae->fb_ie, sme->ie_len, DOT11_MNG_RSN_ID);
+	off = rsn ? wl_sae_pmkid_offset(rsn) : -1;
+	if (off < 0 || off + 2 > rsn[1] + 2)
+		return;
+	n = rsn[off] | rsn[off + 1] << 8;
+	cut = n * WPA2_PMKID_LEN;
+	if (off + 2 + cut > rsn[1] + 2)
+		return;
+	memmove(rsn + off + 2, rsn + off + 2 + cut,
+		sme->ie_len - (rsn - sae->fb_ie) - off - 2 - cut);
+	rsn[off] = rsn[off + 1] = 0;
+	rsn[1] -= cut;
+	sae->fb_sme = *sme;
+	sae->fb_sme.ie = sae->fb_ie;
+	sae->fb_sme.ie_len = sme->ie_len - cut;
+	memcpy(sae->fb_ssid, sme->ssid, sme->ssid_len);
+	sae->fb_sme.ssid = sae->fb_ssid;
+	if (sme->bssid || sme->bssid_hint) {
+		memcpy(sae->fb_bssid, sme->bssid ? sme->bssid : sme->bssid_hint, ETH_ALEN);
+		sae->fb_sme.bssid = sae->fb_bssid;
+		sae->fb_sme.bssid_hint = NULL;
+	}
+	sae->fb_ready = true;
+}
+
+/*
+ * The AP refused the join with a cached PMKID: authenticate with SAE from the
+ * start instead of reporting a failure, which Android counts as a wrong password.
+ * True if the full SAE has started.
+ */
+static bool wl_sae_fallback(struct bcm_cfg80211 *cfg, struct net_device *dev)
+{
+	struct wl_sae *sae = wl_sae;
+	struct cfg80211_connect_params sme;
+	bool ready;
+
+	if (!sae || dev != bcmcfg_to_prmry_ndev(cfg))
+		return false;
+	mutex_lock(&sae->lock);
+	ready = sae->fb_ready;
+	sae->fb_ready = false;
+	sme = sae->fb_sme;
+	mutex_unlock(&sae->lock);
+	if (!ready)
+		return false;
+	WL_ERR(("SAE: cached PMKID refused, full authentication\n"));
+	return !wl_sae_start(cfg, dev, &sme);
 }
 
 /*
@@ -4806,6 +4875,8 @@ wl_cfg80211_connect(struct wiphy *wiphy, struct net_device *dev,
 		mutex_lock(&wl_sae->lock);
 		wl_sae->cfg = cfg;
 		err = wl_sae_patch_fw(wl_sae);
+		if (!err)
+			wl_sae_save_fallback(wl_sae, &sae_sme);
 		mutex_unlock(&wl_sae->lock);
 		if (err)
 			return err;
@@ -9422,6 +9493,10 @@ wl_notify_connect_status(struct bcm_cfg80211 *cfg, bcm_struct_cfgdev *cfgdev,
 				} else {
 					wl_clr_drv_status(cfg, DISCONNECTING, ndev);
 				}
+			} else if (wl_get_drv_status(cfg, CONNECTING, ndev) &&
+				ndev == bcmcfg_to_prmry_ndev(cfg) && wl_sae_active()) {
+				/* The AP ends the join it refused; the SAE after it goes on */
+				WL_ERR(("SAE: link down ignored, authentication going on\n"));
 			} else if (wl_get_drv_status(cfg, CONNECTING, ndev)) {
 				WL_ERR(("link down, during connecting\n"));
 #ifdef ESCAN_RESULT_PATCH
@@ -9447,7 +9522,7 @@ wl_notify_connect_status(struct bcm_cfg80211 *cfg, bcm_struct_cfgdev *cfgdev,
 				wl_notify_escan_complete(cfg, ndev, true, true);
 			if (wl_get_drv_status(cfg, CONNECTING, ndev) &&
 				!wl_get_drv_status(cfg, DISCONNECTING, ndev)) {
-				if (wl_rejoin_schedule(ndev))
+				if (wl_rejoin_schedule(ndev) || wl_sae_fallback(cfg, ndev))
 					return 0;
 				wl_bss_connect_done(cfg, ndev, e, data, false);
 			}
