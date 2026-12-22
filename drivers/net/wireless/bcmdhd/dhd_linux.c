@@ -50,6 +50,7 @@
 #include <linux/ip.h>
 #include <linux/reboot.h>
 #include <linux/notifier.h>
+#include <linux/if_arp.h>
 #include <net/addrconf.h>
 #ifdef ENABLE_ADAPTIVE_SCHED
 #include <linux/cpufreq.h>
@@ -1495,6 +1496,13 @@ static int dhd_set_suspend(int value, dhd_pub_t *dhd)
 	/* set specific cpucore */
 	dhd_set_cpucore(dhd, TRUE);
 #endif /* CUSTOM_SET_CPUCORE */
+
+	if (dhd->info->iflist[0] && dhd->info->iflist[0]->net &&
+	    dhd->info->iflist[0]->net->type == ARPHRD_IEEE80211_RADIOTAP) {
+		dhd_suspend_unlock(dhd);
+		return 0;
+	}
+
 	if (dhd->up) {
 		if (value && dhd->in_suspend) {
 #ifdef PKT_FILTER_SUPPORT
@@ -2613,6 +2621,13 @@ dhd_start_xmit(struct sk_buff *skb, struct net_device *net)
 #endif
 	}
 
+	if (net->type == ARPHRD_IEEE80211_RADIOTAP) {
+		dev_kfree_skb_any(skb);
+		DHD_PERIM_UNLOCK_TRY(DHD_FWDER_UNIT(dhd), TRUE);
+		DHD_OS_WAKE_UNLOCK(&dhd->pub);
+		return NETDEV_TX_OK;
+	}
+
 	/* re-align socket buffer if "skb->data" is odd address */
 	if (((unsigned long)(skb->data)) & 0x1) {
 		unsigned char *data = skb->data;
@@ -2900,6 +2915,42 @@ dhd_rx_frame(dhd_pub_t *dhdp, int ifidx, void *pktbuf, int numpkt, uint8 chan,
 			continue;
 		}
 #endif
+
+		if (ifp->net->type == ARPHRD_IEEE80211_RADIOTAP) {
+			static const u8 rtap_min[8] = { 0, 0, 8, 0, 0, 0, 0, 0 };
+
+			skb = PKTTONATIVE(dhdp->osh, pktbuf);
+			skb->dev = ifp->net;
+			len = skb->len;
+
+			if (len >= ETH_HLEN && ntoh16(eh->ether_type) == ETHER_TYPE_BRCM) {
+				memset(&event, 0, sizeof(event));
+				if (dhd_wl_host_event(dhd, &ifidx, skb->data, len,
+						&event, &data) == BCME_OK) {
+					wl_event_to_host_order(&event);
+					PKTFREE(dhdp->osh, pktbuf, FALSE);
+					continue;
+				}
+			}
+
+			if (skb->len >= 14)
+				skb_trim(skb, skb->len - 4);
+
+			if (skb_headroom(skb) < sizeof(rtap_min) &&
+			    pskb_expand_head(skb, sizeof(rtap_min), 0, GFP_ATOMIC)) {
+				dev_kfree_skb_any(skb);
+				continue;
+			}
+			memcpy(skb_push(skb, sizeof(rtap_min)), rtap_min,
+				sizeof(rtap_min));
+
+			skb_reset_mac_header(skb);
+			skb->pkt_type = PACKET_OTHERHOST;
+			skb->protocol = htons(ETH_P_802_2);
+			skb->ip_summed = CHECKSUM_UNNECESSARY;
+			goto deliver_mon;
+		}
+
 #ifdef DHD_L2_FILTER
 		/* If block_ping is enabled drop the ping packet */
 		if (dhdp->block_ping) {
@@ -3174,6 +3225,8 @@ dhd_rx_frame(dhd_pub_t *dhdp, int ifidx, void *pktbuf, int numpkt, uint8 chan,
 			}
 #endif
 		}
+
+deliver_mon:
 
 		ifp = dhd->iflist[ifidx];
 

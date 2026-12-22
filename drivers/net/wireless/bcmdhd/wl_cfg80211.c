@@ -1707,6 +1707,53 @@ wl_cfg80211_del_virtual_iface(struct wiphy *wiphy, bcm_struct_cfgdev *cfgdev)
 }
 
 static s32
+wl_cfg80211_set_monitor(struct bcm_cfg80211 *cfg, struct net_device *ndev, bool on)
+{
+	s32 val, err;
+
+	if (on) {
+		s32 pm = PM_OFF;
+
+		wl_sae_stop();
+		wl_rejoin_cancel();
+		if (cfg->scan_request)
+			wl_notify_escan_complete(cfg, ndev, true, true);
+		if (wl_get_drv_status(cfg, CONNECTED, ndev)) {
+			scb_val_t scbval;
+			u8 *curbssid = wl_read_prof(cfg, ndev, WL_PROF_BSSID);
+
+			scbval.val = htod32(DOT11_RC_DISASSOC_LEAVING);
+			if (curbssid)
+				memcpy(&scbval.ea, curbssid, ETHER_ADDR_LEN);
+			else
+				memset(&scbval.ea, 0, ETHER_ADDR_LEN);
+			wldev_ioctl(ndev, WLC_DISASSOC, &scbval, sizeof(scbval), true);
+			wl_clr_drv_status(cfg, CONNECTED, ndev);
+			wl_link_down(cfg);
+			wl_init_prof(cfg, ndev);
+		}
+		wldev_iovar_setint(ndev, "mpc", 0);
+		wldev_iovar_setint(ndev, "roam_off", 1);
+		wldev_ioctl(ndev, WLC_SET_PM, &pm, sizeof(pm), true);
+		val = 1;
+		err = wldev_ioctl(ndev, WLC_SET_MONITOR, &val, sizeof(val), true);
+		WL_ERR(("WLC_SET_MONITOR(1) err=%d\n", err));
+		val = 1;
+		wldev_ioctl(ndev, WLC_SET_PROMISC, &val, sizeof(val), true);
+		return err;
+	} else {
+		val = 0;
+		err = wldev_ioctl(ndev, WLC_SET_MONITOR, &val, sizeof(val), true);
+		WL_ERR(("WLC_SET_MONITOR(0) err=%d\n", err));
+		val = 0;
+		wldev_ioctl(ndev, WLC_SET_PROMISC, &val, sizeof(val), true);
+		wldev_iovar_setint(ndev, "roam_off", 0);
+		wldev_iovar_setint(ndev, "mpc", 1);
+		return err;
+	}
+}
+
+static s32
 wl_cfg80211_change_virtual_iface(struct wiphy *wiphy, struct net_device *ndev,
 	enum nl80211_iftype type, u32 *flags,
 	struct vif_params *params)
@@ -1720,10 +1767,19 @@ wl_cfg80211_change_virtual_iface(struct wiphy *wiphy, struct net_device *ndev,
 	chanspec_t chspec;
 	struct bcm_cfg80211 *cfg = wiphy_priv(wiphy);
 	dhd_pub_t *dhd = (dhd_pub_t *)(cfg->pub);
+	enum nl80211_iftype old_type = ndev->ieee80211_ptr->iftype;
 
 	WL_DBG(("Enter type %d\n", type));
 	switch (type) {
 	case NL80211_IFTYPE_MONITOR:
+		if (ndev != bcmcfg_to_prmry_ndev(cfg))
+			return -EOPNOTSUPP;
+		ndev->type = ARPHRD_IEEE80211_RADIOTAP;
+		ndev->ieee80211_ptr->iftype = type;
+		wl_set_mode_by_netdev(cfg, ndev, WL_MODE_BSS);
+		if (wl_get_drv_status(cfg, READY, ndev))
+			return wl_cfg80211_set_monitor(cfg, ndev, true);
+		return 0;
 	case NL80211_IFTYPE_WDS:
 	case NL80211_IFTYPE_MESH_POINT:
 		ap = 1;
@@ -1804,6 +1860,12 @@ wl_cfg80211_change_virtual_iface(struct wiphy *wiphy, struct net_device *ndev,
 			WL_ERR(("SET Adhoc error %d\n", err));
 			return -EINVAL;
 		}
+	}
+
+	if (old_type == NL80211_IFTYPE_MONITOR) {
+		ndev->type = ARPHRD_ETHER;
+		if (wl_get_drv_status(cfg, READY, ndev))
+			wl_cfg80211_set_monitor(cfg, ndev, false);
 	}
 
 	ndev->ieee80211_ptr->iftype = type;
@@ -2444,6 +2506,9 @@ __wl_cfg80211_scan(struct wiphy *wiphy, struct net_device *ndev,
 		return -EINVAL;
 #endif /* WL_SUPPORT_ACS */
 	}
+
+	if (ndev->ieee80211_ptr->iftype == NL80211_IFTYPE_MONITOR)
+		return -EBUSY;
 
 	ndev = ndev_to_wlc_ndev(ndev, cfg);
 
@@ -6798,9 +6863,12 @@ wl_cfg80211_set_channel(struct wiphy *wiphy, struct net_device *dev,
 	dhd_pub_t *dhd =  (dhd_pub_t *)(cfg->pub);
 #endif /* CUSTOM_SET_CPUCORE */
 
+	if (!dev)
+		dev = bcmcfg_to_prmry_ndev(cfg);
+
 	dev = ndev_to_wlc_ndev(dev, cfg);
 	_chan = ieee80211_frequency_to_channel(chan->center_freq);
-	WL_ERR(("netdev_ifidx(%d), chan_type(%d) target channel(%d) \n",
+	WL_DBG(("netdev_ifidx(%d), chan_type(%d) target channel(%d) \n",
 		dev->ifindex, channel_type, _chan));
 
 
@@ -8702,9 +8770,7 @@ static s32 wl_setup_wiphy(struct wireless_dev *wdev, struct device *sdiofunc_dev
 	wdev->wiphy->interface_modes =
 		BIT(NL80211_IFTYPE_STATION)
 		| BIT(NL80211_IFTYPE_ADHOC)
-#if !defined(WL_ENABLE_P2P_IF) && !defined(WL_CFG80211_P2P_DEV_IF)
 		| BIT(NL80211_IFTYPE_MONITOR)
-#endif /* !WL_ENABLE_P2P_IF && !WL_CFG80211_P2P_DEV_IF */
 #if defined(WL_IFACE_COMB_NUM_CHANNELS) || defined(WL_CFG80211_P2P_DEV_IF)
 		| BIT(NL80211_IFTYPE_P2P_CLIENT)
 		| BIT(NL80211_IFTYPE_P2P_GO)
@@ -12272,6 +12338,9 @@ static s32 wl_config_ifmode(struct bcm_cfg80211 *cfg, struct net_device *ndev, s
 	s32 mode = 0;
 	switch (iftype) {
 	case NL80211_IFTYPE_MONITOR:
+		mode = WL_MODE_BSS;
+		infra = 1;
+		break;
 	case NL80211_IFTYPE_WDS:
 		WL_ERR(("type (%d) : currently we do not support this mode\n",
 			iftype));
@@ -12303,6 +12372,12 @@ static s32 wl_config_ifmode(struct bcm_cfg80211 *cfg, struct net_device *ndev, s
 	}
 
 	wl_set_mode_by_netdev(cfg, ndev, mode);
+
+	if (iftype == NL80211_IFTYPE_MONITOR) {
+		ndev->type = ARPHRD_IEEE80211_RADIOTAP;
+		return wl_cfg80211_set_monitor(cfg, ndev, true);
+	}
+	ndev->type = ARPHRD_ETHER;
 
 	return 0;
 }
@@ -12724,6 +12799,10 @@ static s32 __wl_cfg80211_down(struct bcm_cfg80211 *cfg)
 	wl_rejoin_cancel();
 	if (wl_sae)
 		wl_sae->roam_changed = false;	/* the firmware starts afresh */
+
+	if (bcmcfg_to_prmry_ndev(cfg)->ieee80211_ptr->iftype != NL80211_IFTYPE_MONITOR)
+		bcmcfg_to_prmry_ndev(cfg)->ieee80211_ptr->iftype = NL80211_IFTYPE_STATION;
+
 	/* Delete pm_enable_work */
 	wl_add_remove_pm_enable_work(cfg, FALSE, WL_HANDLER_DEL);
 
