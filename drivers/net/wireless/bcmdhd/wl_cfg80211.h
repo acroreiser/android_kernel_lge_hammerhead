@@ -898,6 +898,7 @@ extern struct bcm_cfg80211 *wl_get_cfg(struct net_device *ndev);
 /* btcoex functions */
 void* wl_cfg80211_btcoex_init(struct net_device *ndev);
 void wl_cfg80211_btcoex_deinit(void);
+void wl_cfg80211_btcoex_fw_fix(struct net_device *dev);
 
 #ifdef WL_SUPPORT_AUTO_CHANNEL
 #define CHANSPEC_BUF_SIZE	1024
