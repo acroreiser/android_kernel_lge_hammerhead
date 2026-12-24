@@ -172,6 +172,8 @@ wl_dongle_up(struct net_device *ndev)
 	err = wldev_ioctl(ndev, WLC_UP, &up, sizeof(up), true);
 	if (unlikely(err)) {
 		WL_ERR(("WLC_UP error (%d)\n", err));
+	} else {
+		wl_cfg80211_btcoex_fw_fix(ndev);
 	}
 	return err;
 }
