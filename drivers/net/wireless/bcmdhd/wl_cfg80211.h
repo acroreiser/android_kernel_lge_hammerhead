@@ -965,4 +965,5 @@ struct net_device *wl_cfg80211_get_remain_on_channel_ndev(struct bcm_cfg80211 *c
 
 extern int wl_cfg80211_get_ioctl_version(void);
 extern int wl_cfg80211_enable_roam_offload(struct net_device *dev, bool enable);
+extern void wl_sae_ap_tx_event(u32 event, u32 status);
 #endif				/* _wl_cfg80211_h_ */
