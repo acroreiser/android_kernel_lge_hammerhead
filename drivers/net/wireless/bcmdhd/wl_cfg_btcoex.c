@@ -399,6 +399,32 @@ void* wl_cfg80211_btcoex_init(struct net_device *ndev)
 	return btco_inf;
 }
 
+/*
+ * Firmware 6.37.39.113 gives a Bluetooth inquiry most of the air time at
+ * 2.4 GHz: while Bluetooth searches for devices, most Wi-Fi packets are lost.
+ * Without bit 9 of coexistence parameter 50, Wi-Fi keeps its packets, the
+ * inquiry still finds devices and Bluetooth audio is not disturbed.
+ * The firmware takes the value only while it is up.
+ */
+void wl_cfg80211_btcoex_fw_fix(struct net_device *dev)
+{
+	char *ver;
+	u32 reg = 50;
+	int val;
+
+	ver = kzalloc(WLC_IOCTL_MEDLEN, GFP_KERNEL);
+	if (!ver)
+		return;
+	if (!wldev_iovar_getbuf(dev, "ver", NULL, 0, ver, WLC_IOCTL_MEDLEN - 1, NULL) &&
+		strstr(ver, "6.37.39.113") &&
+		!dev_wlc_intvar_get_reg(dev, "btc_params", reg, &val) && (val & 0x200)) {
+		val &= ~0x200;
+		if (dev_wlc_intvar_set_reg(dev, "btc_params", (char *)&reg, (char *)&val))
+			WL_ERR(("btc_params 50 was not set\n"));
+	}
+	kfree(ver);
+}
+
 void wl_cfg80211_btcoex_deinit()
 {
 	if (!btcoex_info_loc)

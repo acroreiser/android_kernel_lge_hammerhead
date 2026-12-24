@@ -7794,6 +7794,7 @@ wl_cfg80211_bcn_bringup_ap(
 			WL_ERR(("WLC_UP error (%d)\n", err));
 			goto exit;
 		}
+		wl_cfg80211_btcoex_fw_fix(dev);
 
 		memset(&join_params, 0, sizeof(join_params));
 		/* join parameters starts with ssid */
@@ -8260,6 +8261,7 @@ wl_cfg80211_stop_ap(
 			err = -EINVAL;
 			goto exit;
 		}
+		wl_cfg80211_btcoex_fw_fix(dev);
 
 		wl_clr_drv_status(cfg, AP_CREATED, dev);
 		/* Turn on the MPC */
