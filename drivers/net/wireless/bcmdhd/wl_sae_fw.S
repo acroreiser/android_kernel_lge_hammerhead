@@ -44,7 +44,7 @@ rxhook:	@ (wlc, wrxh, p, wlcif): keep received auth frames in a small ring
 	bne	3f
 	ldr	r6, =RXCNT
 	ldr	r7, [r6]
-	cmp	r7, #6
+	cmp	r7, #4
 	bhs	3f
 	ldr	r6, =BUF
 	add	r6, r6, r7, lsl #8
