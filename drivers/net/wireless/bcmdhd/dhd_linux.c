@@ -2345,6 +2345,12 @@ dhd_set_mac_address(struct net_device *dev, void *addr)
 		memcpy(dhd_user_mac.octet, sa->sa_data, ETHER_ADDR_LEN);
 		if (!dhd->pub.up) {
 			memcpy(dev->dev_addr, sa->sa_data, ETHER_ADDR_LEN);
+			/*
+			 * The next start would go back to the default firmware. Stay
+			 * with the one in use, it may be the one for the hotspot.
+			 */
+			if (firmware_path[0] == 0 && dhd->fw_path[0] != 0)
+				strlcpy(firmware_path, dhd->fw_path, sizeof(firmware_path));
 			return 0;
 		}
 	}
