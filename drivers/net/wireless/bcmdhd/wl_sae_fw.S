@@ -63,11 +63,13 @@ rxhook:	@ (wlc, wrxh, p, wlcif): keep received auth frames in a small ring
 	.ltorg			@ 4 pool words at 0x1800a0..0x1800ac
 
 	.thumb_func
-akmhook: @ 0x1800b0: map SAE AKM (8) to PSK (2) when parsing Beacon RSN IE
+akmhook: @ 0x1800b0: map SAE (8) and OWE (18) to PSK (2) in Beacon RSN IE
 	cmp	r3, #8
-	bne	4f
-	movs	r3, #2
+	beq.n	1f
+	cmp	r3, #18
+	bne.n	4f
+1:	movs	r3, #2
 	movs	r2, #1
 4:	uxtb	r2, r2
 	cmp	r2, #1
-	.hword 0xf00c, 0xbc46	@ b.w 0x18c94c
+	.hword 0xf00b, 0xbc44

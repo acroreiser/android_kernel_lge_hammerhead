@@ -254,6 +254,7 @@ common_iface_combinations[] = {
 #ifdef MFP
 #define WL_AKM_SUITE_MFP_1X  0x000FAC05
 #define WL_AKM_SUITE_MFP_PSK 0x000FAC06
+#define WL_AKM_SUITE_OWE	0x000FAC12
 /* firmware wpa_auth values for the SHA256 AKMs, see brcmu_wifi.h */
 #define WL_WPA2_AUTH_1X_SHA256	0x1000
 #define WL_WPA2_AUTH_PSK_SHA256	0x8000
@@ -3766,6 +3767,7 @@ wl_set_key_mgmt(struct net_device *dev, struct cfg80211_connect_params *sme)
 				break;
 #endif
 			case WLAN_AKM_SUITE_SAE:	/* the RSN IE has the real AKM */
+			case WL_AKM_SUITE_OWE:
 			case WLAN_AKM_SUITE_PSK:
 				val = WPA2_AUTH_PSK;
 				break;
@@ -4029,10 +4031,25 @@ wl_cfg80211_do_connect(struct wiphy *wiphy, struct net_device *dev,
 			WL_DBG((" WPA IE is found\n"));
 		}
 		if (wpa_ie != NULL || wpa2_ie != NULL) {
+			u8 owe_wpaie[128];
+			s32 wpaie_err;
+
 			wpaie = (wpa_ie != NULL) ? (u8 *)wpa_ie : (u8 *)wpa2_ie;
 			wpaie_len = (wpa_ie != NULL) ? wpa_ie->length : wpa2_ie->len;
 			wpaie_len += WPA_RSN_IE_TAG_FIXED_LEN;
-			wldev_iovar_setbuf(dev, "wpaie", wpaie, wpaie_len,
+			if (wpa2_ie != NULL && sme->crypto.n_akm_suites &&
+			    sme->crypto.akm_suites[0] == WL_AKM_SUITE_OWE) {
+				bcm_tlv_t *dh = bcm_parse_tlvs((u8 *)sme->ie,
+					sme->ie_len, 255);
+				if (dh && dh->len >= 1 && dh->data[0] == 32 &&
+				    wpaie_len + dh->len + 2 <= sizeof(owe_wpaie)) {
+					memcpy(owe_wpaie, wpa2_ie, wpaie_len);
+					memcpy(owe_wpaie + wpaie_len, dh, dh->len + 2);
+					wpaie = owe_wpaie;
+					wpaie_len += dh->len + 2;
+				}
+			}
+			wpaie_err = wldev_iovar_setbuf(dev, "wpaie", wpaie, wpaie_len,
 				cfg->ioctl_buf, WLC_IOCTL_MAXLEN, &cfg->ioctl_buf_sync);
 		} else {
 			wldev_iovar_setbuf(dev, "wpaie", NULL, 0,
@@ -5194,6 +5211,9 @@ wl_cfg80211_connect(struct wiphy *wiphy, struct net_device *dev,
 	struct cfg80211_connect_params sae_sme;
 	bool is_sae = sme->crypto.n_akm_suites &&
 		sme->crypto.akm_suites[0] == WLAN_AKM_SUITE_SAE;
+	bool is_owe = sme->crypto.n_akm_suites &&
+		sme->crypto.akm_suites[0] == WL_AKM_SUITE_OWE;
+	bool is_sae_or_owe = (is_sae || is_owe);
 
 	RETURN_EIO_IF_NOT_UP(cfg);
 	if (dev == bcmcfg_to_prmry_ndev(cfg))
@@ -5202,7 +5222,38 @@ wl_cfg80211_connect(struct wiphy *wiphy, struct net_device *dev,
 		return is_sae ? -EOPNOTSUPP : wl_cfg80211_do_connect(wiphy, dev, sme);
 	wl_sae_stop();
 	if (dev == bcmcfg_to_prmry_ndev(cfg))
-		wl_sae_set_roaming(wl_sae, dev, is_sae);
+		wl_sae_set_roaming(wl_sae, dev, is_sae_or_owe);
+	if (is_owe) {
+		struct cfg80211_connect_params owe_sme = *sme;
+		u8 owe_bssid[ETH_ALEN];
+		bcm_tlv_t *dh = bcm_parse_tlvs((u8 *)sme->ie, sme->ie_len, 255);
+		s32 err;
+
+		if (dev != bcmcfg_to_prmry_ndev(cfg) || !sme->ssid)
+			return -EOPNOTSUPP;
+		owe_sme.crypto.wpa_versions = NL80211_WPA_VERSION_2;
+		owe_sme.channel = sme->channel ? sme->channel : sme->channel_hint;
+		owe_sme.bssid = sme->bssid ? sme->bssid : sme->bssid_hint;
+		if (!owe_sme.channel || !owe_sme.bssid) {
+			struct cfg80211_bss *bss = cfg80211_get_bss(
+				bcmcfg_to_wiphy(cfg), owe_sme.channel,
+				owe_sme.bssid, owe_sme.ssid, owe_sme.ssid_len,
+				WLAN_CAPABILITY_ESS, WLAN_CAPABILITY_ESS);
+			if (bss) {
+				memcpy(owe_bssid, bss->bssid, ETH_ALEN);
+				owe_sme.bssid = owe_bssid;
+				owe_sme.channel = bss->channel;
+				cfg80211_put_bss(bss);
+			}
+		}
+		mutex_lock(&wl_sae->lock);
+		wl_sae->cfg = cfg;
+		err = wl_sae_patch_fw(wl_sae);
+		mutex_unlock(&wl_sae->lock);
+		if (err)
+			return err;
+		return wl_cfg80211_do_connect(wiphy, dev, &owe_sme);
+	}
 	if (!is_sae)
 		return wl_cfg80211_do_connect(wiphy, dev, sme);
 	if (dev != bcmcfg_to_prmry_ndev(cfg) || !sme->ssid)
