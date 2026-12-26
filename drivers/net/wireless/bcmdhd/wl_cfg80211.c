@@ -76,6 +76,7 @@
 #include "wl_sae_fw.h"
 #include "wl_sae_ap_fw.h"
 #include "wl_mon_fw.h"
+#include "wl_mon_rx_fw.h"
 #endif /* (LINUX_VERSION_CODE > KERNEL_VERSION(3, 13, 0)) || defined(WL_VENDOR_EXT_SUPPORT) */
 #ifdef WL11U
 #if !defined(WL_ENABLE_P2P_IF) && !defined(WL_CFG80211_P2P_DEV_IF)
@@ -1740,9 +1741,9 @@ wl_cfg80211_set_monitor(struct bcm_cfg80211 *cfg, struct net_device *ndev, bool 
 		wldev_iovar_setint(ndev, "mpc", 0);
 		wldev_iovar_setint(ndev, "roam_off", 1);
 		wldev_ioctl(ndev, WLC_SET_PM, &pm, sizeof(pm), true);
-		val = 1;
+		val = 2;
 		err = wldev_ioctl(ndev, WLC_SET_MONITOR, &val, sizeof(val), true);
-		WL_ERR(("WLC_SET_MONITOR(1) err=%d\n", err));
+		WL_ERR(("WLC_SET_MONITOR(2) err=%d\n", err));
 		val = 1;
 		wldev_ioctl(ndev, WLC_SET_PROMISC, &val, sizeof(val), true);
 		wl_sae_ap_stop();
@@ -5408,27 +5409,119 @@ static s32 wl_mon_callsite_write(struct bcm_cfg80211 *cfg, u16 hw1, u16 hw2)
 	return wl_mon_mem_write(cfg, WL_MON_CALL_W0, w, sizeof(w));
 }
 
+#define WL_MON_MEM_CHUNK 256
+
+static s32 wl_mon_mem_write_large(struct bcm_cfg80211 *cfg,
+	  u32 addr, const void *data, u32 len)
+{
+	const u8 *src = data;
+	u32 offset = 0;
+	u32 chunk;
+	s32 err;
+
+	while (offset < len) {
+		chunk = min_t(u32, len - offset, WL_MON_MEM_CHUNK);
+
+		err = wl_mon_mem_write(cfg, addr + offset,
+			  (void *)(src + offset), chunk);
+		if (err)
+			return err;
+
+		offset += chunk;
+	}
+
+	return 0;
+}
+
+static s32 wl_mon_mem_read_large(struct bcm_cfg80211 *cfg,
+	 u32 addr,  void *data, u32 len)
+{
+	u8 *dst = data;
+	u32 offset = 0;
+	u32 chunk;
+	s32 err;
+
+	while (offset < len) {
+		chunk = min_t(u32, len - offset, WL_MON_MEM_CHUNK);
+
+		err = wl_mon_mem_read(cfg, addr + offset, chunk);
+		if (err)
+			return err;
+
+		memcpy(dst + offset, wl_mon_xfer, chunk);
+		offset += chunk;
+	}
+
+	return 0;
+}
+
+/* TX hook stays as-is; only this installer function is extended for RX. */
 static s32 wl_mon_patch_fw(struct bcm_cfg80211 *cfg, bool on)
 {
 	u16 hw1, hw2;
-	u32 table, v;
+	u32 table, v, rx_call;
+	bool tx_original, tx_installed;
 	s32 err;
 
 	if (!on) {
 		dhd_mon_tx_armed = false;
-		/* the flag first: while it is 0 the hook passes frames through */
+
+		/* Disarm TX and RX before restoring either callsite. */
 		v = 0;
-		wl_mon_mem_write(cfg, WL_MON_FLAG_ADDR, &v, 4);
-		/* put the branch back only if the hook is really in place */
+		err = wl_mon_mem_write(cfg, WL_MON_FLAG_ADDR, &v, 4);
+		if (err)
+			return err;
+
+		err = wl_mon_mem_read(cfg, WL_MON_RX_SITE, 4);
+		if (err)
+			return err;
+		rx_call = ((u32 *)wl_mon_xfer)[0];
+
+		if (rx_call == WL_MON_RX_HOOK) {
+			v = WL_MON_RX_ORIG;
+			err = wl_mon_mem_write(cfg, WL_MON_RX_SITE, &v, 4);
+			if (err)
+				return err;
+		} else if (rx_call != WL_MON_RX_ORIG) {
+			WL_ERR(("MON: unknown RX callsite %08x\n", rx_call));
+			return -EOPNOTSUPP;
+		}
+
+		/* Restore TX direct callsite. */
 		err = wl_mon_callsite_read(cfg, &hw1, &hw2);
-		if (!err && hw1 == WL_MON_CALL_HW1_HOOK && hw2 == WL_MON_CALL_HW2_HOOK)
+		if (err)
+			return err;
+		if (hw1 == WL_MON_CALL_HW1_HOOK &&
+			hw2 == WL_MON_CALL_HW2_HOOK) {
 			err = wl_mon_callsite_write(cfg,
 				WL_MON_CALL_HW1_ORIG, WL_MON_CALL_HW2_ORIG);
-		v = WL_MON_TABLE_ORIG;
-		wl_mon_mem_write(cfg, WL_MON_TABLE, &v, 4);
+			if (err)
+				return err;
+		} else if (hw1 != WL_MON_CALL_HW1_ORIG ||
+					hw2 != WL_MON_CALL_HW2_ORIG) {
+			WL_ERR(("MON: unknown TX callsite %04x %04x\n", hw1, hw2));
+			return -EOPNOTSUPP;
+		}
+
+		/* Restore TX function table. */
+		err = wl_mon_mem_read(cfg, WL_MON_TABLE, 4);
+		if (err)
+			return err;
+		table = ((u32 *)wl_mon_xfer)[0];
+		if (table == WL_MON_TABLE_HOOK) {
+			v = WL_MON_TABLE_ORIG;
+			err = wl_mon_mem_write(cfg, WL_MON_TABLE, &v, 4);
+			if (err)
+				return err;
+		} else if (table != WL_MON_TABLE_ORIG) {
+			WL_ERR(("MON: unknown TX table entry %08x\n", table));
+			return -EOPNOTSUPP;
+		}
+
 		return BCME_OK;
 	}
 
+	/* Read and validate current TX hook state. */
 	err = wl_mon_callsite_read(cfg, &hw1, &hw2);
 	if (err)
 		return err;
@@ -5437,46 +5530,104 @@ static s32 wl_mon_patch_fw(struct bcm_cfg80211 *cfg, bool on)
 		return err;
 	table = ((u32 *)wl_mon_xfer)[0];
 
-	if (hw1 == WL_MON_CALL_HW1_HOOK && hw2 == WL_MON_CALL_HW2_HOOK &&
-		table == WL_MON_TABLE_HOOK) {
-		/* already installed, e.g. the firmware was not reloaded */
-	} else if (hw1 == WL_MON_CALL_HW1_ORIG && hw2 == WL_MON_CALL_HW2_ORIG &&
-		table == WL_MON_TABLE_ORIG) {
-		err = wl_mon_restore_sae(cfg);
-		if (err)
-			return err;
-		err = wl_mon_mem_write(cfg, WL_MON_CODE_ADDR, wl_mon_code,
-			sizeof(wl_mon_code));
-		if (err)
-			return err;
-		err = wl_mon_mem_read(cfg, WL_MON_CODE_ADDR, sizeof(wl_mon_code));
-		if (err)
-			return err;
-		if (memcmp(wl_mon_xfer, wl_mon_code, sizeof(wl_mon_code))) {
-			WL_ERR(("MON: firmware patch did not verify\n"));
-			return -EIO;
-		}
-		v = 0;
-		wl_mon_mem_write(cfg, WL_MON_FLAG_ADDR, &v, 4);
-		err = wl_mon_callsite_write(cfg,
-			WL_MON_CALL_HW1_HOOK, WL_MON_CALL_HW2_HOOK);
-		if (err)
-			return err;
-		v = WL_MON_TABLE_HOOK;
-		err = wl_mon_mem_write(cfg, WL_MON_TABLE, &v, 4);
-		if (err)
-			return err;
-	} else {
-		WL_ERR(("MON: unknown firmware (site %04x %04x table %08x), not supported\n",
+	tx_original =
+		hw1 == WL_MON_CALL_HW1_ORIG &&
+		hw2 == WL_MON_CALL_HW2_ORIG &&
+		table == WL_MON_TABLE_ORIG;
+	tx_installed =
+		hw1 == WL_MON_CALL_HW1_HOOK &&
+		hw2 == WL_MON_CALL_HW2_HOOK &&
+		table == WL_MON_TABLE_HOOK;
+
+	if (!tx_original && !tx_installed) {
+		WL_ERR(("MON: unknown TX hooks (site %04x %04x table %08x)\n",
 			hw1, hw2, table));
 		return -EOPNOTSUPP;
 	}
 
+	/* Read and validate RX hook state. */
+	err = wl_mon_mem_read(cfg, WL_MON_RX_SITE, 4);
+	if (err)
+		return err;
+	rx_call = ((u32 *)wl_mon_xfer)[0];
+	if (rx_call != WL_MON_RX_ORIG && rx_call != WL_MON_RX_HOOK) {
+		WL_ERR(("MON: unknown RX callsite %08x\n", rx_call));
+		return -EOPNOTSUPP;
+	}
+
+	/* Disable both hooks before any code or branch is changed. */
+	v = 0;
+	err = wl_mon_mem_write(cfg, WL_MON_FLAG_ADDR, &v, 4);
+	if (err)
+		return err;
+
+	/* Install TX code when needed; otherwise verify the existing code. */
+	if (tx_original) {
+		err = wl_mon_restore_sae(cfg);
+		if (err)
+			return err;
+
+		err = wl_mon_mem_write(cfg, WL_MON_CODE_ADDR,
+			wl_mon_code, sizeof(wl_mon_code));
+		if (err)
+		return err;
+	}
+
+	err = wl_mon_mem_read(cfg, WL_MON_CODE_ADDR, sizeof(wl_mon_code));
+	if (err)
+		return err;
+	if (memcmp(wl_mon_xfer, wl_mon_code, sizeof(wl_mon_code))) {
+		WL_ERR(("MON: TX code verification failed\n"));
+		return -EIO;
+	}
+
+	if (tx_original) {
+		err = wl_mon_callsite_write(cfg,
+			WL_MON_CALL_HW1_HOOK, WL_MON_CALL_HW2_HOOK);
+		if (err)
+			return err;
+
+		v = WL_MON_TABLE_HOOK;
+		err = wl_mon_mem_write(cfg, WL_MON_TABLE, &v, 4);
+		if (err)
+			return err;
+	}
+
+	/* Detach an old RX branch before replacing its payload. */
+	if (rx_call == WL_MON_RX_HOOK) {
+		v = WL_MON_RX_ORIG;
+		err = wl_mon_mem_write(cfg, WL_MON_RX_SITE, &v, 4);
+		if (err)
+			return err;
+	}
+
+	u8 verify[sizeof(wl_mon_rx_code)];
+
+	err = wl_mon_mem_write_large(cfg, WL_MON_RX_CODE_ADDR,
+								 wl_mon_rx_code,
+								 sizeof(wl_mon_rx_code));
+	if (err)
+	return err;
+
+	err = wl_mon_mem_read_large(cfg, WL_MON_RX_CODE_ADDR,
+								verify, sizeof(verify));
+	if (err)
+		return err;
+
+	if (memcmp(verify, wl_mon_rx_code, sizeof(verify)))
+		return -EIO;
+
+	v = WL_MON_RX_HOOK;
+	err = wl_mon_mem_write(cfg, WL_MON_RX_SITE, &v, 4);
+	if (err)
+		return err;
+
+	/* Arm TX and RX together, only after both hooks are installed. */
 	v = 1;
 	err = wl_mon_mem_write(cfg, WL_MON_FLAG_ADDR, &v, 4);
 	dhd_mon_tx_armed = !err;
 	if (err)
-		WL_ERR(("MON: cannot arm the firmware hook (err %d)\n", err));
+		WL_ERR(("MON: cannot arm TX/RX hooks (err %d)\n", err));
 	return err;
 }
 

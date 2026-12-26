@@ -2939,38 +2939,17 @@ dhd_rx_frame(dhd_pub_t *dhdp, int ifidx, void *pktbuf, int numpkt, uint8 chan,
 		}
 #endif
 
-		if (ifp->net->type == ARPHRD_IEEE80211_RADIOTAP) {
-			static const u8 rtap_min[8] = { 0, 0, 8, 0, 0, 0, 0, 0 };
-
+		if (dhd_mon_tx_armed && ifp->net &&
+				ifp->net->type == ARPHRD_IEEE80211_RADIOTAP) {
 			skb = PKTTONATIVE(dhdp->osh, pktbuf);
 			skb->dev = ifp->net;
-			len = skb->len;
-
-			if (len >= ETH_HLEN && ntoh16(eh->ether_type) == ETHER_TYPE_BRCM) {
-				memset(&event, 0, sizeof(event));
-				if (dhd_wl_host_event(dhd, &ifidx, skb->data, len,
-						&event, &data) == BCME_OK) {
-					wl_event_to_host_order(&event);
-					PKTFREE(dhdp->osh, pktbuf, FALSE);
-					continue;
-				}
-			}
-
-			if (skb->len >= 14)
-				skb_trim(skb, skb->len - 4);
-
-			if (skb_headroom(skb) < sizeof(rtap_min) &&
-			    pskb_expand_head(skb, sizeof(rtap_min), 0, GFP_ATOMIC)) {
-				dev_kfree_skb_any(skb);
-				continue;
-			}
-			memcpy(skb_push(skb, sizeof(rtap_min)), rtap_min,
-				sizeof(rtap_min));
 
 			skb_reset_mac_header(skb);
+
 			skb->pkt_type = PACKET_OTHERHOST;
 			skb->protocol = htons(ETH_P_802_2);
 			skb->ip_summed = CHECKSUM_UNNECESSARY;
+
 			goto deliver_mon;
 		}
 
