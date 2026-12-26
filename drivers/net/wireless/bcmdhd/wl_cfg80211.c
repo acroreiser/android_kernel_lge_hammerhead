@@ -7177,6 +7177,42 @@ wl_cfg80211_change_bss(struct wiphy *wiphy,
 	return 0;
 }
 
+static struct ieee80211_channel *
+wl_cfg80211_get_channel(struct wiphy *wiphy)
+{
+	struct bcm_cfg80211 *cfg = wiphy_priv(wiphy);
+	struct net_device *dev = bcmcfg_to_prmry_ndev(cfg);
+	channel_info_t ci;
+	enum ieee80211_band band;
+	u32 channel;
+	u32 freq;
+	int err;
+
+	memset(&ci, 0, sizeof(ci));
+
+	err = wldev_ioctl(dev, WLC_GET_CHANNEL,
+			&ci, sizeof(ci), false);
+	if (err) {
+		WL_ERR(("WLC_GET_CHANNEL failed: %d\n", err));
+		return NULL;
+	}
+
+	channel = dtoh32(ci.hw_channel);
+
+	if (!channel || channel > MAXCHANNEL)
+		return NULL;
+
+	band = (channel <= CH_MAX_2G_CHANNEL) ?
+		IEEE80211_BAND_2GHZ : IEEE80211_BAND_5GHZ;
+
+	if (!wiphy->bands[band])
+		return NULL;
+
+	freq = ieee80211_channel_to_frequency(channel, band);
+
+	return ieee80211_get_channel(wiphy, freq);
+}
+
 static s32
 wl_cfg80211_set_channel(struct wiphy *wiphy, struct net_device *dev,
 	struct ieee80211_channel *chan,
@@ -8984,6 +9020,7 @@ static struct cfg80211_ops wl_cfg80211_ops = {
 	.mgmt_frame_register = wl_cfg80211_mgmt_frame_register,
 	.change_bss = wl_cfg80211_change_bss,
 #if (LINUX_VERSION_CODE < KERNEL_VERSION(3, 6, 0))
+	.get_channel = wl_cfg80211_get_channel,
 	.set_channel = wl_cfg80211_set_channel,
 #endif
 #if (LINUX_VERSION_CODE < KERNEL_VERSION(3, 4, 0))
