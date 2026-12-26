@@ -75,6 +75,7 @@
 #include <dhd_bus.h>
 #include "wl_sae_fw.h"
 #include "wl_sae_ap_fw.h"
+#include "wl_mon_fw.h"
 #endif /* (LINUX_VERSION_CODE > KERNEL_VERSION(3, 13, 0)) || defined(WL_VENDOR_EXT_SUPPORT) */
 #ifdef WL11U
 #if !defined(WL_ENABLE_P2P_IF) && !defined(WL_CFG80211_P2P_DEV_IF)
@@ -513,7 +514,9 @@ wl_cfg80211_add_iw_ie(struct bcm_cfg80211 *cfg, struct net_device *ndev, s32 bss
 
 static s32 wl_setup_wiphy(struct wireless_dev *wdev, struct device *dev, void *data);
 static void wl_sae_stop(void);
+static void wl_sae_ap_stop(void);
 static bool wl_sae_active(void);
+static s32 wl_mon_patch_fw(struct bcm_cfg80211 *cfg, bool on);
 static bool wl_sae_fallback(struct bcm_cfg80211 *cfg, struct net_device *dev);
 static s32 wl_sae_start(struct bcm_cfg80211 *cfg, struct net_device *dev,
 	const struct cfg80211_connect_params *sme);
@@ -1742,8 +1745,12 @@ wl_cfg80211_set_monitor(struct bcm_cfg80211 *cfg, struct net_device *ndev, bool 
 		WL_ERR(("WLC_SET_MONITOR(1) err=%d\n", err));
 		val = 1;
 		wldev_ioctl(ndev, WLC_SET_PROMISC, &val, sizeof(val), true);
+		wl_sae_ap_stop();
+		if (wl_mon_patch_fw(cfg, true))
+			WL_ERR(("MON: tx patch failed, injection stays off\n"));
 		return err;
 	} else {
+		wl_mon_patch_fw(cfg, false);
 		val = 0;
 		err = wldev_ioctl(ndev, WLC_SET_MONITOR, &val, sizeof(val), true);
 		WL_ERR(("WLC_SET_MONITOR(0) err=%d\n", err));
@@ -4466,6 +4473,11 @@ static s32 wl_sae_patch_fw(struct wl_sae *sae)
 	u32 tx, rx, akm;
 	s32 err;
 
+	/* the SAE code shares the monitor hook's RAM hole (0x180040): take the
+	 * monitor branch sites back first, or the hole would be overwritten
+	 * while monitor TX frames still jump into it */
+	wl_mon_patch_fw(sae->cfg, false);
+
 	err = wl_sae_read(sae, WL_SAE_TX_SITE, sizeof(u32));
 	tx = sae->mem[0];
 	if (!err)
@@ -5279,6 +5291,193 @@ wl_cfg80211_connect(struct wiphy *wiphy, struct net_device *dev,
 		return wl_cfg80211_do_connect(wiphy, dev, &sae_sme);
 	}
 	return wl_sae_start(cfg, dev, &sae_sme);
+}
+
+
+/*
+ * Monitor mode TX: raw frame injection through a dongle hook (wl_mon_fw.h).
+ * The hook lives in the same RAM hole (0x180040) as the SAE dongle patches,
+ * so the SAE hook sites are taken back before the monitor code moves in;
+ * wl_sae_patch_fw() re-applies them lazily on the next connection.
+ */
+
+#define WL_MON_XFER_MAX	(8 + 256)
+static u8 wl_mon_xfer[WL_MON_XFER_MAX];
+
+static s32 wl_mon_mem_read(struct bcm_cfg80211 *cfg, u32 addr, u32 len)
+{
+	u32 params[2] = { addr, len };
+
+	return dhd_bus_iovar_op((dhd_pub_t *)cfg->pub, "membytes",
+		params, sizeof(params), wl_mon_xfer, sizeof(wl_mon_xfer), FALSE);
+}
+
+static s32 wl_mon_mem_write(struct bcm_cfg80211 *cfg, u32 addr, const void *buf, u32 len)
+{
+	u32 *h = (u32 *)wl_mon_xfer;
+
+	h[0] = addr;
+	h[1] = len;
+	memcpy(&h[2], buf, len);
+	return dhd_bus_iovar_op((dhd_pub_t *)cfg->pub, "membytes",
+		NULL, 0, wl_mon_xfer, 2 * sizeof(u32) + len, TRUE);
+}
+
+/* Restore the SAE hook sites (station and hotspot) to their original words */
+static s32 wl_mon_restore_sae(struct bcm_cfg80211 *cfg)
+{
+	static const u32 sta[3][3] = {
+		{ WL_SAE_TX_SITE, WL_SAE_TX_ORIG, WL_SAE_TX_HOOK },
+		{ WL_SAE_RX_SITE, WL_SAE_RX_ORIG, WL_SAE_RX_HOOK },
+		{ WL_SAE_AKM_SITE, WL_SAE_AKM_ORIG, WL_SAE_AKM_HOOK },
+	};
+	u32 i, cur;
+	s32 err;
+
+	for (i = 0; i < ARRAY_SIZE(sta); i++) {
+		err = wl_mon_mem_read(cfg, sta[i][0], 4);
+		if (err)
+			return err;
+		cur = ((u32 *)wl_mon_xfer)[0];
+		if (cur == sta[i][1])
+			continue;
+		if (cur != sta[i][2]) {
+			WL_ERR(("MON: SAE site %08x is %08x, not supported\n",
+				sta[i][0], cur));
+			return -EOPNOTSUPP;
+		}
+		err = wl_mon_mem_write(cfg, sta[i][0], &sta[i][1], 4);
+		if (err)
+			return err;
+	}
+	for (i = 0; i < ARRAY_SIZE(wl_sae_ap_sites); i++) {
+		err = wl_mon_mem_read(cfg, wl_sae_ap_sites[i][0], 4);
+		if (err)
+			return err;
+		cur = ((u32 *)wl_mon_xfer)[0];
+		if (cur == wl_sae_ap_sites[i][1])
+			continue;
+		if (cur != wl_sae_ap_sites[i][2]) {
+			WL_ERR(("MON: SAE AP site %08x is %08x, not supported\n",
+				wl_sae_ap_sites[i][0], cur));
+			return -EOPNOTSUPP;
+		}
+		err = wl_mon_mem_write(cfg, wl_sae_ap_sites[i][0],
+			&wl_sae_ap_sites[i][1], 4);
+		if (err)
+			return err;
+	}
+	return BCME_OK;
+}
+
+/*
+ * The dongle membytes iovar aligns every address down to 4 bytes, and the
+ * branch at WL_MON_CALL_SITE sits at a 2 mod 4 address: both of its
+ * halfwords are reached through the two aligned words around it
+ * (WL_MON_CALL_W0 and WL_MON_CALL_W0 + 4, see wl_mon_fw.h).
+ */
+static s32 wl_mon_callsite_read(struct bcm_cfg80211 *cfg, u16 *hw1, u16 *hw2)
+{
+	u32 w[2];
+	s32 err;
+
+	err = wl_mon_mem_read(cfg, WL_MON_CALL_W0, sizeof(w));
+	if (err)
+		return err;
+	memcpy(w, wl_mon_xfer, sizeof(w));
+	/* the shifts below are for a site at a 2 mod 4 address */
+	BUILD_BUG_ON((WL_MON_CALL_SITE & 3u) != 2);
+	*hw1 = (u16)(w[0] >> 16);		/* halfword at WL_MON_CALL_SITE */
+	*hw2 = (u16)(w[1] & 0xffff);	/* halfword at WL_MON_CALL_SITE + 2 */
+	return BCME_OK;
+}
+
+/* read-modify-write: the neighbour halfwords (the tail of the preceding
+ * pop.w and the following cmp) keep the values read from the firmware */
+static s32 wl_mon_callsite_write(struct bcm_cfg80211 *cfg, u16 hw1, u16 hw2)
+{
+	u32 w[2];
+	s32 err;
+
+	err = wl_mon_mem_read(cfg, WL_MON_CALL_W0, sizeof(w));
+	if (err)
+		return err;
+	memcpy(w, wl_mon_xfer, sizeof(w));
+	w[0] = (w[0] & 0xffffu) | ((u32)hw1 << 16);
+	w[1] = (w[1] & 0xffff0000u) | hw2;
+	return wl_mon_mem_write(cfg, WL_MON_CALL_W0, w, sizeof(w));
+}
+
+static s32 wl_mon_patch_fw(struct bcm_cfg80211 *cfg, bool on)
+{
+	u16 hw1, hw2;
+	u32 table, v;
+	s32 err;
+
+	if (!on) {
+		dhd_mon_tx_armed = false;
+		/* the flag first: while it is 0 the hook passes frames through */
+		v = 0;
+		wl_mon_mem_write(cfg, WL_MON_FLAG_ADDR, &v, 4);
+		/* put the branch back only if the hook is really in place */
+		err = wl_mon_callsite_read(cfg, &hw1, &hw2);
+		if (!err && hw1 == WL_MON_CALL_HW1_HOOK && hw2 == WL_MON_CALL_HW2_HOOK)
+			err = wl_mon_callsite_write(cfg,
+				WL_MON_CALL_HW1_ORIG, WL_MON_CALL_HW2_ORIG);
+		v = WL_MON_TABLE_ORIG;
+		wl_mon_mem_write(cfg, WL_MON_TABLE, &v, 4);
+		return BCME_OK;
+	}
+
+	err = wl_mon_callsite_read(cfg, &hw1, &hw2);
+	if (err)
+		return err;
+	err = wl_mon_mem_read(cfg, WL_MON_TABLE, 4);
+	if (err)
+		return err;
+	table = ((u32 *)wl_mon_xfer)[0];
+
+	if (hw1 == WL_MON_CALL_HW1_HOOK && hw2 == WL_MON_CALL_HW2_HOOK &&
+		table == WL_MON_TABLE_HOOK) {
+		/* already installed, e.g. the firmware was not reloaded */
+	} else if (hw1 == WL_MON_CALL_HW1_ORIG && hw2 == WL_MON_CALL_HW2_ORIG &&
+		table == WL_MON_TABLE_ORIG) {
+		err = wl_mon_restore_sae(cfg);
+		if (err)
+			return err;
+		err = wl_mon_mem_write(cfg, WL_MON_CODE_ADDR, wl_mon_code,
+			sizeof(wl_mon_code));
+		if (err)
+			return err;
+		err = wl_mon_mem_read(cfg, WL_MON_CODE_ADDR, sizeof(wl_mon_code));
+		if (err)
+			return err;
+		if (memcmp(wl_mon_xfer, wl_mon_code, sizeof(wl_mon_code))) {
+			WL_ERR(("MON: firmware patch did not verify\n"));
+			return -EIO;
+		}
+		v = 0;
+		wl_mon_mem_write(cfg, WL_MON_FLAG_ADDR, &v, 4);
+		err = wl_mon_callsite_write(cfg,
+			WL_MON_CALL_HW1_HOOK, WL_MON_CALL_HW2_HOOK);
+		if (err)
+			return err;
+		v = WL_MON_TABLE_HOOK;
+		err = wl_mon_mem_write(cfg, WL_MON_TABLE, &v, 4);
+		if (err)
+			return err;
+	} else {
+		WL_ERR(("MON: unknown firmware (site %04x %04x table %08x), not supported\n",
+			hw1, hw2, table));
+		return -EOPNOTSUPP;
+	}
+
+	v = 1;
+	err = wl_mon_mem_write(cfg, WL_MON_FLAG_ADDR, &v, 4);
+	dhd_mon_tx_armed = !err;
+	if (err)
+		WL_ERR(("MON: cannot arm the firmware hook (err %d)\n", err));
+	return err;
 }
 
 static void wl_sae_init(struct bcm_cfg80211 *cfg)
@@ -13183,6 +13382,9 @@ static s32 __wl_cfg80211_down(struct bcm_cfg80211 *cfg)
 	wl_rejoin_cancel();
 	if (wl_sae)
 		wl_sae->roam_changed = false;	/* the firmware starts afresh */
+
+	/* the firmware may be reloaded from now on: forget the dongle hook */
+	wl_mon_patch_fw(cfg, false);
 
 	if (bcmcfg_to_prmry_ndev(cfg)->ieee80211_ptr->iftype != NL80211_IFTYPE_MONITOR)
 		bcmcfg_to_prmry_ndev(cfg)->ieee80211_ptr->iftype = NL80211_IFTYPE_STATION;

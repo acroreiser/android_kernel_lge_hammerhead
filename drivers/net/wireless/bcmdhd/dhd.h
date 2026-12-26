@@ -628,6 +628,8 @@ typedef enum dhd_attach_states
  * bus_hdrlen specifies required headroom for bus module header.
  */
 extern dhd_pub_t *dhd_attach(osl_t *osh, struct dhd_bus *bus, uint bus_hdrlen);
+/* monitor mode: radiotap TX is allowed while the wl_mon dongle hook is armed */
+extern bool dhd_mon_tx_armed;
 #if defined(WLP2P) && defined(WL_CFG80211)
 /* To allow attach/detach calls corresponding to p2p0 interface  */
 extern int dhd_attach_p2p(dhd_pub_t *);

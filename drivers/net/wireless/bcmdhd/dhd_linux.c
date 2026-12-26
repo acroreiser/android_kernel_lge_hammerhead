@@ -2569,6 +2569,9 @@ dhd_sendpkt(dhd_pub_t *dhdp, int ifidx, void *pktbuf)
 	return ret;
 }
 
+/* set while the wl_mon dongle hook is armed, see wl_mon_fw.h */
+bool dhd_mon_tx_armed;
+
 int BCMFASTPATH
 dhd_start_xmit(struct sk_buff *skb, struct net_device *net)
 {
@@ -2628,10 +2631,24 @@ dhd_start_xmit(struct sk_buff *skb, struct net_device *net)
 	}
 
 	if (net->type == ARPHRD_IEEE80211_RADIOTAP) {
-		dev_kfree_skb_any(skb);
-		DHD_PERIM_UNLOCK_TRY(DHD_FWDER_UNIT(dhd), TRUE);
-		DHD_OS_WAKE_UNLOCK(&dhd->pub);
-		return NETDEV_TX_OK;
+		/* frame injection: when the dongle hook is armed, radiotap frames
+		 * go down the normal data path; the hook strips BDC and radiotap
+		 * and transmits the 802.11 frame raw. Otherwise keep dropping.
+		 */
+		u16 rtap_len = (skb->len >= 8) ?
+			(skb->data[2] | (skb->data[3] << 8)) : 0;
+
+		if (!dhd_mon_tx_armed || skb->len < 8 || skb->data[0] != 0 ||
+			rtap_len < 8 || rtap_len > skb->len) {
+			ifp->stats.tx_dropped++;
+			dhd->pub.tx_dropped++;
+			dev_kfree_skb_any(skb);
+			DHD_PERIM_UNLOCK_TRY(DHD_FWDER_UNIT(dhd), TRUE);
+			DHD_OS_WAKE_UNLOCK(&dhd->pub);
+			return NETDEV_TX_OK;
+		}
+		skb->priority = 0;
+		/* keep the radiotap header: the firmware hook removes it */
 	}
 
 	/* re-align socket buffer if "skb->data" is odd address */
