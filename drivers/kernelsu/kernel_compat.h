@@ -14,9 +14,7 @@
 #ifndef __KSU_H_KERNEL_COMPAT
 #define __KSU_H_KERNEL_COMPAT
 
-#if LINUX_VERSION_CODE < KERNEL_VERSION (4, 18, 0)
-#include "external/linux_overflow.h"
-#endif
+#include <linux/overflow.h>
 
 #if LINUX_VERSION_CODE < KERNEL_VERSION (3, 9, 0)
 #include "external/linux_hashtable.h"

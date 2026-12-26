@@ -483,6 +483,9 @@ static inline void kfree_byref(void *buf) { kfree(*(void **)buf); }
 #define memcmp		__builtin_memcmp
 #define memcpy		__builtin_memcpy
 #define memmove		__builtin_memmove
+#ifdef memset
+#undef memset
+#endif
 #define memset		__builtin_memset
 #define strcasecmp	__builtin_strcasecmp
 #define strcat		__builtin_strcat

@@ -6,6 +6,7 @@
 #include <linux/percpu.h>
 #include <linux/hardirq.h>
 #include <linux/perf_event.h>
+#include <linux/overflow.h>
 
 struct trace_array;
 struct tracer;
@@ -311,8 +312,6 @@ extern int trace_define_field(struct ftrace_event_call *call, const char *type,
 extern int trace_add_event_call(struct ftrace_event_call *call);
 extern void trace_remove_event_call(struct ftrace_event_call *call);
 extern int trace_event_get_offsets(struct ftrace_event_call *call);
-
-#define is_signed_type(type)	(((type)(-1)) < 0)
 
 int trace_set_clr_event(const char *system, const char *event, int set);
 
