@@ -20,6 +20,8 @@ extern unsigned int unix_tot_inflight;
 extern spinlock_t unix_table_lock;
 extern struct hlist_head unix_socket_table[2 * UNIX_HASH_SIZE];
 
+extern spinlock_t unix_gc_lock;
+
 struct unix_address {
 	atomic_t	refcnt;
 	int		len;
