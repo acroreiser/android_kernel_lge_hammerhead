@@ -33,6 +33,10 @@
 #include "helper.h"
 #include "clock.h"
 
+/* check whether the descriptor bLength has the minimal length */
+#define DESC_LENGTH_CHECK(p) \
+	 (p->bLength >= sizeof(*p))
+
 static struct uac_clock_source_descriptor *
 	snd_usb_find_clock_source(struct usb_host_interface *ctrl_iface,
 				  int clock_id)
@@ -42,6 +46,9 @@ static struct uac_clock_source_descriptor *
 	while ((cs = snd_usb_find_csint_desc(ctrl_iface->extra,
 					     ctrl_iface->extralen,
 					     cs, UAC2_CLOCK_SOURCE))) {
+		if (!DESC_LENGTH_CHECK(cs))
+			continue;
+
 		if (cs->bClockID == clock_id)
 			return cs;
 	}
@@ -58,6 +65,12 @@ static struct uac_clock_selector_descriptor *
 	while ((cs = snd_usb_find_csint_desc(ctrl_iface->extra,
 					     ctrl_iface->extralen,
 					     cs, UAC2_CLOCK_SELECTOR))) {
+		if (!DESC_LENGTH_CHECK(cs))
+			continue;
+
+		if (cs->bLength < sizeof(*cs) + cs->bNrInPins + 1 + 1)
+			continue;
+
 		if (cs->bClockID == clock_id)
 			return cs;
 	}
@@ -74,6 +87,10 @@ static struct uac_clock_multiplier_descriptor *
 	while ((cs = snd_usb_find_csint_desc(ctrl_iface->extra,
 					     ctrl_iface->extralen,
 					     cs, UAC2_CLOCK_MULTIPLIER))) {
+
+		if (!DESC_LENGTH_CHECK(cs))
+			continue;
+
 		if (cs->bClockID == clock_id)
 			return cs;
 	}
