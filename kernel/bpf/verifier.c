@@ -427,6 +427,38 @@ static void print_bpf_insn(const struct bpf_verifier_env *env,
 	}
 }
 
+struct bpf_pending_state {
+	struct bpf_verifier_state_list *sl;
+	int insn_idx;
+	int depth;
+	struct bpf_pending_state *next;
+};
+
+static struct bpf_pending_state *pending_states;
+
+static void flush_pending_states(struct bpf_verifier_env *env, int cur_depth)
+{
+	while (pending_states && pending_states->depth > cur_depth) {
+		struct bpf_pending_state *p = pending_states;
+
+		pending_states = p->next;
+		p->sl->next = env->explored_states[p->insn_idx];
+		env->explored_states[p->insn_idx] = p->sl;
+		kfree(p);
+	}
+}
+
+static void free_pending_states(void)
+{
+	while (pending_states) {
+		struct bpf_pending_state *p = pending_states;
+
+		pending_states = p->next;
+		kfree(p->sl);
+		kfree(p);
+	}
+}
+
 static int pop_stack(struct bpf_verifier_env *env, int *prev_insn_idx)
 {
 	struct bpf_verifier_stack_elem *elem;
@@ -443,6 +475,7 @@ static int pop_stack(struct bpf_verifier_env *env, int *prev_insn_idx)
 	kfree(env->head);
 	env->head = elem;
 	env->stack_size--;
+	flush_pending_states(env, env->stack_size);
 	return insn_idx;
 }
 
@@ -2820,8 +2853,10 @@ static int push_insn(int t, int w, int e, struct bpf_verifier_env *env)
 		insn_stack[cur_stack++] = w;
 		return 1;
 	} else if ((insn_state[w] & 0xF0) == DISCOVERED) {
-	//	verbose("back-edge from insn %d to %d\n", t, w);
-	//	return -EINVAL;
+		if (!env->allow_ptr_leaks) {
+			verbose("back-edge from insn %d to %d\n", t, w);
+			return -EINVAL;
+		}
 	} else if (insn_state[w] == EXPLORED) {
 		/* forward- or cross-edge */
 		insn_state[t] = DISCOVERED | e;
@@ -3102,6 +3137,7 @@ static int is_state_visited(struct bpf_verifier_env *env, int insn_idx)
 {
 	struct bpf_verifier_state_list *new_sl;
 	struct bpf_verifier_state_list *sl;
+	struct bpf_pending_state *p;
 
 	sl = env->explored_states[insn_idx];
 	if (!sl)
@@ -3129,10 +3165,19 @@ static int is_state_visited(struct bpf_verifier_env *env, int insn_idx)
 	if (!new_sl)
 		return -ENOMEM;
 
+	p = kmalloc(sizeof(*p), GFP_USER);
+	if (!p) {
+		kfree(new_sl);
+		return -ENOMEM;
+	}
+
 	/* add new state to the head of linked list */
 	memcpy(&new_sl->state, &env->cur_state, sizeof(env->cur_state));
-	new_sl->next = env->explored_states[insn_idx];
-	env->explored_states[insn_idx] = new_sl;
+	p->sl = new_sl;
+	p->insn_idx = insn_idx;
+	p->depth = env->stack_size;
+	p->next = pending_states;
+	pending_states = p;
 	return 0;
 }
 
@@ -3976,17 +4021,18 @@ int bpf_check(struct bpf_prog **prog, union bpf_attr *attr)
 	if (!env->explored_states)
 		goto skip_full_check;
 
+	env->allow_ptr_leaks = capable(CAP_SYS_ADMIN);
+
 	ret = check_cfg(env);
 	if (ret < 0)
 		goto skip_full_check;
-
-	env->allow_ptr_leaks = capable(CAP_SYS_ADMIN);
 
 	ret = do_check(env);
 
 skip_full_check:
 	while (pop_stack(env, NULL) >= 0);
 	free_states(env);
+	free_pending_states();
 
 	if (ret == 0)
 		sanitize_dead_code(env);
@@ -4075,17 +4121,18 @@ int bpf_analyzer(struct bpf_prog *prog, const struct bpf_ext_analyzer_ops *ops,
 	if (!env->explored_states)
 		goto skip_full_check;
 
+	env->allow_ptr_leaks = capable(CAP_SYS_ADMIN);
+
 	ret = check_cfg(env);
 	if (ret < 0)
 		goto skip_full_check;
-
-	env->allow_ptr_leaks = capable(CAP_SYS_ADMIN);
 
 	ret = do_check(env);
 
 skip_full_check:
 	while (pop_stack(env, NULL) >= 0);
 	free_states(env);
+	free_pending_states();
 
 	mutex_unlock(&bpf_verifier_lock);
 	vfree(env->insn_aux_data);
