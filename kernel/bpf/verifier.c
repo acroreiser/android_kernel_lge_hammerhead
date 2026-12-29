@@ -2442,12 +2442,20 @@ static void reg_set_min_max_inv(struct bpf_reg_state *true_reg,
 	}
 }
 
+static bool reg_type_may_be_null(enum bpf_reg_type type)
+{
+	return type == PTR_TO_MAP_VALUE_OR_NULL ||
+	       type == PTR_TO_SOCKET_OR_NULL ||
+	       type == PTR_TO_SOCK_COMMON_OR_NULL ||
+	       type == PTR_TO_MEM_OR_NULL;
+}
+
 static void mark_map_reg(struct bpf_reg_state *regs, u32 regno, u32 id,
 			 enum bpf_reg_type type)
 {
 	struct bpf_reg_state *reg = &regs[regno];
 
-	if (reg->type == PTR_TO_MAP_VALUE_OR_NULL && reg->id == id) {
+	if (reg_type_may_be_null(reg->type) && reg->id == id) {
 		if (type == UNKNOWN_VALUE) {
 			__mark_reg_unknown_value(regs, regno);
 		} else if (reg->type == PTR_TO_MAP_VALUE_OR_NULL) {
@@ -2578,7 +2586,7 @@ static int check_cond_jmp_op(struct bpf_verifier_env *env,
 	/* detect if R == 0 where R is returned from bpf_map_lookup_elem() */
 	if (BPF_SRC(insn->code) == BPF_K &&
 	    insn->imm == 0 && (opcode == BPF_JEQ || opcode == BPF_JNE) &&
-	    dst_reg->type == PTR_TO_MAP_VALUE_OR_NULL) {
+	    reg_type_may_be_null(dst_reg->type)) {
 		/* Mark all identical map registers in each branch as either
 		 * safe or unknown depending R == 0 or R != 0 conditional.
 		 */
