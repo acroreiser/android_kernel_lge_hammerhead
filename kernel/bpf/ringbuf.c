@@ -266,6 +266,8 @@ static int ringbuf_map_mmap(struct bpf_map *map, struct vm_area_struct *vma)
 	} else {
 		vma->vm_flags &= ~VM_MAYWRITE;
 	}
+	if (vma->vm_pgoff > ULONG_MAX - RINGBUF_PGOFF)
+		return -EINVAL;
 	/* remap_vmalloc_range() checks size and offset constraints */
 	return remap_vmalloc_range(vma, rb_map->rb,
 				   vma->vm_pgoff + RINGBUF_PGOFF);
