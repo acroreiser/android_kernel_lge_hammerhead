@@ -1959,18 +1959,19 @@ static void adjust_reg_min_max_vals(struct bpf_verifier_env *env,
 		 * for that.  Otherwise the minimum is 0 and the max is the max
 		 * value we could AND against.
 		 */
-		if (min_val < 0)
-			dst_reg->min_value = BPF_REGISTER_MIN_RANGE;
-		else
+		if (min_val < 0) {
+			reset_reg_range_values(regs, insn->dst_reg);
+		} else {
 			dst_reg->min_value = 0;
-		dst_reg->max_value = max_val;
+			dst_reg->max_value = max_val;
+		}
 		break;
 	case BPF_LSH:
 		/* Gotta have special overflow logic here, if we're shifting
 		 * more than MAX_RANGE then just assume we have an invalid
 		 * range.
 		 */
-		if (min_val > ilog2(BPF_REGISTER_MAX_RANGE))
+		if (min_val < 0 || min_val > ilog2(BPF_REGISTER_MAX_RANGE))
 			dst_reg->min_value = BPF_REGISTER_MIN_RANGE;
 		else if (dst_reg->min_value != BPF_REGISTER_MIN_RANGE)
 			dst_reg->min_value <<= min_val;
