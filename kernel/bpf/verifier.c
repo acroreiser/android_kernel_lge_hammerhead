@@ -1870,19 +1870,29 @@ static int evaluate_reg_imm_alu(struct bpf_verifier_env *env,
 	struct bpf_reg_state *src_reg = &regs[insn->src_reg];
 	u8 opcode = BPF_OP(insn->code);
 
-	if (BPF_SRC(insn->code) == BPF_X && src_reg->type == UNKNOWN_VALUE)
+	if (BPF_SRC(insn->code) == BPF_X && src_reg->type == UNKNOWN_VALUE) {
+		if (BPF_CLASS(insn->code) != BPF_ALU64) {
+			mark_reg_unknown_value(regs, insn->dst_reg);
+			return 0;
+		}
 		return evaluate_reg_imm_alu_unknown(env, insn);
+	}
 
-	/* dst_reg->type == CONST_IMM here, simulate execution of 'add' insn.
-	 * Don't care about overflow or negative values, just add them
-	 */
-	if (opcode == BPF_ADD && BPF_SRC(insn->code) == BPF_K)
-		dst_reg->imm += insn->imm;
-	else if (opcode == BPF_ADD && BPF_SRC(insn->code) == BPF_X &&
-		 src_reg->type == CONST_IMM)
-		dst_reg->imm += src_reg->imm;
-	else
+	if ((opcode == BPF_ADD || opcode == BPF_AND) &&
+	    (BPF_SRC(insn->code) == BPF_K || src_reg->type == CONST_IMM)) {
+		s64 src_imm = BPF_SRC(insn->code) == BPF_K ?
+			      (s64)insn->imm : src_reg->imm;
+
+		if (opcode == BPF_ADD)
+			dst_reg->imm += src_imm;
+		else
+			dst_reg->imm &= src_imm;
+
+		if (BPF_CLASS(insn->code) == BPF_ALU)
+			dst_reg->imm = (u32)dst_reg->imm;
+	} else {
 		mark_reg_unknown_value(regs, insn->dst_reg);
+	}
 	return 0;
 }
 
@@ -2018,10 +2028,12 @@ static void adjust_reg_min_max_vals(struct bpf_verifier_env *env,
 		/* RSH by a negative number is undefined, and the BPF_RSH is an
 		 * unsigned shift, so make the appropriate casts.
 		 */
-		if (min_val < 0 || dst_reg->min_value < 0)
+		if (min_val < 0 || dst_reg->min_value < 0 ||
+		    max_val >= 64 || min_val >= 64) {
 			reset_reg_range_values(regs, insn->dst_reg);
-		else
-			dst_reg->min_value = (u64)(dst_reg->min_value) >> max_val;
+			break;
+		}
+		dst_reg->min_value = (u64)(dst_reg->min_value) >> max_val;
 		if (dst_reg->max_value != BPF_REGISTER_MAX_RANGE)
 			dst_reg->max_value >>= min_val;
 		break;
@@ -2238,8 +2250,7 @@ static int check_alu_op(struct bpf_verifier_env *env, struct bpf_insn *insn)
 			   env->allow_ptr_leaks) {
 			/* unknown += K|X */
 			return evaluate_reg_alu(env, insn);
-		} else if (BPF_CLASS(insn->code) == BPF_ALU64 &&
-			   dst_reg->type == CONST_IMM &&
+		} else if (dst_reg->type == CONST_IMM &&
 			   env->allow_ptr_leaks) {
 			/* reg_imm += K|X */
 			return evaluate_reg_imm_alu(env, insn);
@@ -2583,20 +2594,42 @@ static int check_cond_jmp_op(struct bpf_verifier_env *env,
 	dst_reg = &regs[insn->dst_reg];
 
 	/* detect if R == 0 where R was initialized to zero earlier */
-	if (BPF_SRC(insn->code) == BPF_K &&
-	    (opcode == BPF_JEQ || opcode == BPF_JNE) &&
-	    dst_reg->type == CONST_IMM && dst_reg->imm == insn->imm) {
-		if (opcode == BPF_JEQ) {
-			/* if (imm == imm) goto pc+off;
-			 * only follow the goto, ignore fall-through
-			 */
-			*insn_idx += insn->off;
-			return 0;
-		} else {
-			/* if (imm != imm) goto pc+off;
-			 * only follow fall-through branch, since
-			 * that's where the program will go
-			 */
+	if (dst_reg->type == CONST_IMM &&
+	    (BPF_SRC(insn->code) == BPF_K ||
+	     regs[insn->src_reg].type == CONST_IMM)) {
+		s64 src_imm = BPF_SRC(insn->code) == BPF_K ?
+			      (s64)insn->imm : regs[insn->src_reg].imm;
+		bool taken = false, known = true;
+
+		switch (opcode) {
+		case BPF_JEQ:
+			taken = dst_reg->imm == src_imm;
+			break;
+		case BPF_JNE:
+			taken = dst_reg->imm != src_imm;
+			break;
+		case BPF_JGT:
+			taken = (u64)dst_reg->imm > (u64)src_imm;
+			break;
+		case BPF_JGE:
+			taken = (u64)dst_reg->imm >= (u64)src_imm;
+			break;
+		case BPF_JSGT:
+			taken = dst_reg->imm > src_imm;
+			break;
+		case BPF_JSGE:
+			taken = dst_reg->imm >= src_imm;
+			break;
+		case BPF_JSET:
+			taken = ((u64)dst_reg->imm & (u64)src_imm) != 0;
+			break;
+		default:
+			known = false;
+			break;
+		}
+		if (known) {
+			if (taken)
+				*insn_idx += insn->off;
 			return 0;
 		}
 	}
