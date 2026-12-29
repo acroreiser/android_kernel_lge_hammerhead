@@ -706,6 +706,19 @@ static int check_map_access(struct bpf_verifier_env *env, u32 regno, int off,
 	return 0;
 }
 
+static int check_mem_region_access(struct bpf_verifier_env *env, u32 regno,
+				   int off, int size, u32 mem_size,
+				   bool zero_size_allowed)
+{
+	if (off < 0 || size < 0 || (size == 0 && !zero_size_allowed) ||
+	    (u64)off + size > mem_size) {
+		verbose("invalid access to memory, mem_size=%u off=%d size=%d\n",
+			mem_size, off, size);
+		return -EACCES;
+	}
+	return 0;
+}
+
 /* check read/write into an adjusted map element */
 static int check_map_access_adj(struct bpf_verifier_env *env, u32 regno,
 				int off, int size)
@@ -906,9 +919,6 @@ static int check_mem_access(struct bpf_verifier_env *env, int insn_idx, u32 regn
 	if (err)
 		return err;
 
-	if (reg->type == PTR_TO_MEM_OR_NULL)
-			reg->type = PTR_TO_MEM;
-
 	if (reg->type == PTR_TO_MAP_VALUE ||
 	    reg->type == PTR_TO_MAP_VALUE_ADJ) {
 		if (t == BPF_WRITE && value_regno >= 0 &&
@@ -930,8 +940,8 @@ static int check_mem_access(struct bpf_verifier_env *env, int insn_idx, u32 regn
 			verbose("R%d leaks addr into mem\n", value_regno);
 			return -EACCES;
 		}
-		err = 0;//check_mem_region_access(env, regno, off, size,
-				//	      reg->mem_size, false);
+		err = check_mem_region_access(env, regno, off, size,
+					      reg->mem_size, false);
 		if (!err && t == BPF_READ && value_regno >= 0)
 			mark_reg_unknown_value_and_range(state->regs, value_regno);
 	} else if (reg->type == PTR_TO_CTX) {
@@ -1108,9 +1118,9 @@ static int check_helper_mem_access(struct bpf_verifier_env *env, int regno,
 	case PTR_TO_MAP_VALUE:
 		return check_map_access(env, regno, 0, access_size);
 	case PTR_TO_MEM:
-		return 0;//check_mem_region_access(env, regno, reg->off,
-					//       access_size, reg->mem_size,
-					  //     zero_size_allowed);
+		return check_mem_region_access(env, regno, 0, access_size,
+					       regs[regno].mem_size,
+					       zero_size_allowed);
 	case PTR_TO_MAP_VALUE_ADJ:
 		return check_map_access_adj(env, regno, 0, access_size);
 	default: /* const_imm|ptr_to_stack or invalid ptr */
@@ -1154,21 +1164,21 @@ static int check_func_arg(struct bpf_verifier_env *env, u32 regno,
 		expected_type = PTR_TO_STACK;
 
 		if (type == CONST_IMM && reg->imm == 0 &&
-		    arg_type == ARG_PTR_TO_ALLOC_MEM_OR_NULL)
-			/* final test in check_stack_boundary() */;
-		else if (type == CONST_IMM && reg->imm == 0 &&
 		    arg_type == ARG_PTR_TO_MAP_VALUE_OR_NULL)
 			/* final test in check_stack_boundary() */;
 		else if (type != PTR_TO_PACKET && type != expected_type)
 			goto err_type;
 	} else if (arg_type == ARG_CONST_SIZE ||
-		   arg_type == ARG_CONST_SIZE_OR_ZERO ||
-		   arg_type == ARG_CONST_ALLOC_SIZE_OR_ZERO) {
+		   arg_type == ARG_CONST_SIZE_OR_ZERO) {
 		expected_type = CONST_IMM;
 		/* One exception. Allow UNKNOWN_VALUE registers when the
 		 * boundaries are known and don't cause unsafe memory accesses
 		 */
 		if (type != UNKNOWN_VALUE && type != expected_type)
+			goto err_type;
+	} else if (arg_type == ARG_CONST_ALLOC_SIZE_OR_ZERO) {
+		expected_type = CONST_IMM;
+		if (type != expected_type)
 			goto err_type;
 	} else if (arg_type == ARG_CONST_MAP_PTR) {
 		expected_type = CONST_PTR_TO_MAP;
@@ -1194,10 +1204,7 @@ static int check_func_arg(struct bpf_verifier_env *env, u32 regno,
 		 * passed in as argument, it's a CONST_IMM type. Final test
 		 * happens during stack boundary checking.
 		 */
-		if (type == CONST_IMM && reg->imm == 0 &&
-			arg_type == ARG_PTR_TO_ALLOC_MEM_OR_NULL)
-			/* final test in check_stack_boundary() */;
-		else if (type != PTR_TO_PACKET && type != PTR_TO_MAP_VALUE && type != PTR_TO_MEM &&
+		if (type != PTR_TO_PACKET && type != PTR_TO_MAP_VALUE && type != PTR_TO_MEM &&
 			 type != PTR_TO_MAP_VALUE_ADJ && type != expected_type)
 			goto err_type;
 		meta->raw_mode = arg_type == ARG_PTR_TO_UNINIT_MEM;
@@ -1313,19 +1320,17 @@ static int check_func_arg(struct bpf_verifier_env *env, u32 regno,
 						      zero_size_allowed, meta);
 			if (err)
 				return err;
-		} else if (arg_type == ARG_PTR_TO_ALLOC_MEM ||
-	       arg_type == ARG_PTR_TO_ALLOC_MEM_OR_NULL) {
-//			if (!tnum_is_const(reg->var_off)) {
-//				verbose(env, "R%d unbounded size, use 'var &= const' or 'if (var < const)'\n",
-//					regno);
-//				return -EACCES;
-//			}
-			meta->mem_size = reg->mem_size;
 		} else {
 			/* register is CONST_IMM */
 			err = check_helper_mem_access(env, regno - 1, reg->imm,
 						      zero_size_allowed, meta);
 		}
+	} else if (arg_type == ARG_CONST_ALLOC_SIZE_OR_ZERO) {
+		if (reg->imm < 0 || reg->imm > (UINT_MAX / 4)) {
+			verbose("R%d invalid alloc size %lld\n", regno, reg->imm);
+			return -EACCES;
+		}
+		meta->mem_size = reg->imm;
 	}
 
 	return err;
