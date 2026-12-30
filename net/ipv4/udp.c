@@ -578,6 +578,22 @@ found:
  * to find the appropriate port.
  */
 
+static bool inet6_sk_no_ipv4_addr(const struct sock *sk)
+{
+#if IS_ENABLED(CONFIG_IPV6)
+	const struct ipv6_pinfo *np = inet6_sk(sk);
+
+	if (sk->sk_family != AF_INET6)
+		return false;
+
+	return np &&
+	       !ipv6_addr_any(&np->rcv_saddr) &&
+	       !ipv6_addr_v4mapped(&np->rcv_saddr);
+#else
+	return false;
+#endif
+}
+
 void __udp4_lib_err(struct sk_buff *skb, u32 info, struct udp_table *udptable)
 {
 	struct inet_sock *inet;
@@ -592,6 +608,11 @@ void __udp4_lib_err(struct sk_buff *skb, u32 info, struct udp_table *udptable)
 
 	sk = __udp4_lib_lookup(net, iph->daddr, uh->dest,
 			iph->saddr, uh->source, skb->dev->ifindex, udptable);
+
+	if (sk && unlikely(inet6_sk_no_ipv4_addr(sk))) {
+		ICMP_INC_STATS_BH(net, ICMP_MIB_INERRORS);
+		goto out;
+	}
 	if (sk == NULL) {
 		ICMP_INC_STATS_BH(net, ICMP_MIB_INERRORS);
 		return;	/* No socket for error */

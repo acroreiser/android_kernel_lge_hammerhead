@@ -1836,6 +1836,17 @@ EXPORT_SYMBOL_GPL(ipv4_update_pmtu);
 void ipv4_sk_update_pmtu(struct sk_buff *skb, struct sock *sk, u32 mtu)
 {
 	const struct inet_sock *inet = inet_sk(sk);
+	struct dst_entry *odst = NULL;
+
+	odst = sk_dst_get(sk);
+
+	if (odst) {
+		bool not_ipv4 = odst->ops->family != AF_INET;
+
+		dst_release(odst);
+		if (not_ipv4)
+			return;
+	}
 
 	return ipv4_update_pmtu(skb, sock_net(sk), mtu,
 				sk->sk_bound_dev_if, sk->sk_mark,
