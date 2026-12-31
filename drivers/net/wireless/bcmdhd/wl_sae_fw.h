@@ -41,4 +41,22 @@ static const u32 wl_sae_code[] = {
 	0xbc44f00c,
 };
 
+/*
+ * Optional second part, for OWE: wait longer for the association response.
+ * WL_SAE_WAIT_CNT_ADDR holds how many more times 310 ms to wait. Source: waithook.
+ */
+#define WL_SAE_WAIT_CODE_ADDR	0x1800c8
+#define WL_SAE_WAIT_CNT_ADDR	0x18013c
+/* replaced instructions: ldr r5, [r0]; sub sp, #56 */
+#define WL_SAE_WAIT_SITE	0x1a97c8
+#define WL_SAE_WAIT_ORIG	0xb08e6805
+#define WL_SAE_WAIT_HOOK	0xbc7ef7d6
+
+static const u32 wl_sae_wait_code[] = {
+	0xb08e6805, 0xf893682b, 0xb1933024, 0x1310f8d0,
+	0x2b0a688b, 0x4a08d10d, 0xb1536813, 0x60133b01,
+	0x680968a8, 0x729bf44f, 0xf6a62300, 0xf029ff55,
+	0xf029bbe8, 0xbf00bb67, 0x0018013c,
+};
+
 #endif /* _wl_sae_fw_h_ */

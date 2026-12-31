@@ -4059,6 +4059,8 @@ wl_cfg80211_do_connect(struct wiphy *wiphy, struct net_device *dev,
 			}
 			wpaie_err = wldev_iovar_setbuf(dev, "wpaie", wpaie, wpaie_len,
 				cfg->ioctl_buf, WLC_IOCTL_MAXLEN, &cfg->ioctl_buf_sync);
+			if (wpaie_err)
+				WL_ERR(("wpaie error (%d), len %d\n", wpaie_err, wpaie_len));
 		} else {
 			wldev_iovar_setbuf(dev, "wpaie", NULL, 0,
 				cfg->ioctl_buf, WLC_IOCTL_MAXLEN, &cfg->ioctl_buf_sync);
@@ -4406,6 +4408,7 @@ static bool wl_rejoin_schedule(struct net_device *dev)
 #define WL_SAE_DWELL_CONFIRM_MS	250	/* a refusal may come only once */
 #define WL_SAE_IE_MAX		512
 #define WL_SAE_PLCP_LEN		6
+#define WL_OWE_MORE_WAIT	6	/* times 310 ms */
 #define WL_SAE_RING_HDR		2
 #define WL_SAE_MEM_MAX		320	/* a ring slot or the hotspot code */
 
@@ -4422,6 +4425,7 @@ struct wl_sae {
 	bool sae_network;	/* the last connect was to an SAE network */
 	bool have_pmkid;
 	bool roam_changed;
+	bool long_wait;
 	s32 saved_roam_off;
 	u32 rx_seen;
 	u32 rx_total;
@@ -4521,6 +4525,51 @@ static s32 wl_sae_patch_fw(struct wl_sae *sae)
 		return err;
 	WL_ERR(("SAE: firmware patched\n"));
 	return BCME_OK;
+}
+
+/*
+ * How much longer than 310 ms to wait for the association response. An AP
+ * computes its OWE key only after the request, which can take longer than that.
+ * Without this, only fast APs work, so an error is not a reason to stop.
+ */
+static void wl_sae_set_wait(struct wl_sae *sae, u32 more)
+{
+	u32 site;
+
+	if (wl_sae_read(sae, WL_SAE_WAIT_SITE, sizeof(u32)))
+		return;
+	site = sae->mem[0];
+	if (site == WL_SAE_WAIT_ORIG) {
+		if (!more)
+			return;
+		if (wl_sae_write(sae, WL_SAE_WAIT_CODE_ADDR, wl_sae_wait_code,
+				sizeof(wl_sae_wait_code)) ||
+			wl_sae_read(sae, WL_SAE_WAIT_CODE_ADDR, sizeof(wl_sae_wait_code)) ||
+			memcmp(sae->mem, wl_sae_wait_code, sizeof(wl_sae_wait_code)) ||
+			wl_sae_write32(sae, WL_SAE_WAIT_CNT_ADDR, 0) ||
+			wl_sae_write32(sae, WL_SAE_WAIT_SITE, WL_SAE_WAIT_HOOK)) {
+			WL_ERR(("OWE: could not set a longer wait\n"));
+			return;
+		}
+	} else if (site != WL_SAE_WAIT_HOOK) {
+		WL_ERR(("OWE: unknown firmware (%08x), no longer wait\n", site));
+		return;
+	}
+	if (wl_sae_write32(sae, WL_SAE_WAIT_CNT_ADDR, more))
+		WL_ERR(("OWE: could not set a longer wait\n"));
+	sae->long_wait = more != 0;
+}
+
+/* The OWE join is over or given up: from here on only the normal 310 ms */
+static void wl_sae_end_wait(struct bcm_cfg80211 *cfg)
+{
+	if (!wl_sae || !wl_sae->long_wait)
+		return;
+	mutex_lock(&wl_sae->lock);
+	wl_sae->cfg = cfg;
+	wl_sae_set_wait(wl_sae, 0);
+	wl_sae->long_wait = false;
+	mutex_unlock(&wl_sae->lock);
 }
 
 static s32 wl_sae_set_rx(struct wl_sae *sae, s32 on)
@@ -5296,6 +5345,7 @@ wl_cfg80211_connect(struct wiphy *wiphy, struct net_device *dev,
 	if (dev == bcmcfg_to_prmry_ndev(cfg)) {
 		wl_sae->sae_network = is_sae;
 		wl_sae_set_roaming(wl_sae, dev, is_sae_or_owe);
+		wl_sae_end_wait(cfg);
 	}
 	if (is_owe) {
 		struct cfg80211_connect_params owe_sme = *sme;
@@ -5323,6 +5373,8 @@ wl_cfg80211_connect(struct wiphy *wiphy, struct net_device *dev,
 		mutex_lock(&wl_sae->lock);
 		wl_sae->cfg = cfg;
 		err = wl_sae_patch_fw(wl_sae);
+		if (!err)
+			wl_sae_set_wait(wl_sae, WL_OWE_MORE_WAIT);
 		mutex_unlock(&wl_sae->lock);
 		if (err)
 			return err;
@@ -5732,8 +5784,10 @@ wl_cfg80211_disconnect(struct wiphy *wiphy, struct net_device *dev,
 	WL_ERR(("Reason %d\n", reason_code));
 	RETURN_EIO_IF_NOT_UP(cfg);
 	wl_sae_stop();
-	if (dev == bcmcfg_to_prmry_ndev(cfg))
+	if (dev == bcmcfg_to_prmry_ndev(cfg)) {
 		wl_rejoin_cancel();
+		wl_sae_end_wait(cfg);
+	}
 	act = *(bool *) wl_read_prof(cfg, dev, WL_PROF_ACT);
 	curbssid = wl_read_prof(cfg, dev, WL_PROF_BSSID);
 

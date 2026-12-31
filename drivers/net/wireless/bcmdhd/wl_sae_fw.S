@@ -73,3 +73,36 @@ akmhook: @ 0x1800b0: map SAE (8) and OWE (18) to PSK (2) in Beacon RSN IE
 4:	uxtb	r2, r2
 	cmp	r2, #1
 	.hword 0xf00c, 0xbc44	@ b.w 0x18c94c
+
+/*
+ * wl_sae_wait_code[], assembled on its own at 0x1800c8 (-Ttext=0x1800c8).
+ * Runs at 0x1a97c8, in the function that the firmware calls when the time for
+ * an authentication or association is over; r0 = the interface.
+ */
+	.section .wait, "ax"
+	.global waithook
+	.thumb_func
+waithook:
+	ldr	r5, [r0, #0]		@ the two replaced instructions
+	sub	sp, #56
+	ldr	r3, [r5, #0]
+	ldrb.w	r3, [r3, #36]		@ Wi-Fi is on, as the function checks itself
+	cbz	r3, 9f
+	ldr.w	r1, [r0, #784]
+	ldr	r3, [r1, #8]
+	cmp	r3, #10			@ association request sent, no answer yet
+	bne.n	9f
+	ldr	r2, 8f
+	ldr	r3, [r2, #0]
+	cbz	r3, 9f
+	subs	r3, #1
+	str	r3, [r2, #0]
+	ldr	r0, [r5, #8]		@ start the same timer again, as at 0x1a7574
+	ldr	r1, [r1, #0]
+	mov.w	r2, #310
+	movs	r3, #0
+	bl	0x26fa0
+	b.w	0x1a98ca		@ end of the function
+9:	b.w	0x1a97cc		@ go on as before
+	.balign 4
+8:	.word	0x0018013c
