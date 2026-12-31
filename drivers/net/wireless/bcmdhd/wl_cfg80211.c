@@ -4404,6 +4404,7 @@ static bool wl_rejoin_schedule(struct net_device *dev)
 #define WL_SAE_TIMEOUT_MS	4000	/* for each of the two steps */
 #define WL_SAE_RETRY_MS		300
 #define WL_SAE_MAX_TX		10
+#define WL_SAE_RESTART_TX	4	/* Confirms without an answer before a new exchange */
 #define WL_SAE_DWELL_MS		120
 #define WL_SAE_DWELL_CONFIRM_MS	250	/* a refusal may come only once */
 #define WL_SAE_IE_MAX		512
@@ -4422,6 +4423,8 @@ struct wl_sae {
 	bool auth_ok;
 	bool commit;		/* the AP has answered our Commit */
 	bool confirm;		/* the AP has answered our Confirm */
+	bool tx_confirm;	/* the last frame of user space was our Confirm */
+	bool restarted;		/* this is the second exchange of the same join */
 	bool sae_network;	/* the last connect was to an SAE network */
 	bool have_pmkid;
 	bool roam_changed;
@@ -4436,6 +4439,7 @@ struct wl_sae {
 	unsigned long tx_time;
 	unsigned long listen_end;
 	unsigned long deadline;
+	unsigned long start;
 	struct ieee80211_channel *chan;
 	struct cfg80211_connect_params sme;
 	u8 ssid[IEEE80211_MAX_SSID_LEN];
@@ -4924,8 +4928,9 @@ static s32 wl_sae_tx(struct net_device *dev, const u8 *buf, size_t len)
 	if (sae->active && sae->dev == dev && !memcmp(mgmt->da, sae->bssid, ETH_ALEN)) {
 		memset(&sae->af, 0, sizeof(sae->af));
 		sae->af.channel = ieee80211_frequency_to_channel(sae->chan->center_freq);
-		sae->af.dwell_time = le16_to_cpu(mgmt->u.auth.auth_transaction) == 2 ?
-			WL_SAE_DWELL_CONFIRM_MS : WL_SAE_DWELL_MS;
+		sae->tx_confirm = le16_to_cpu(mgmt->u.auth.auth_transaction) == 2;
+		sae->af.dwell_time = sae->tx_confirm ? WL_SAE_DWELL_CONFIRM_MS :
+			WL_SAE_DWELL_MS;
 		memcpy(&sae->af.BSSID, mgmt->bssid, ETH_ALEN);
 		memcpy(&sae->af.action_frame.da, mgmt->da, ETH_ALEN);
 		sae->af.action_frame.len = len - DOT11_MGMT_HDR_LEN;
@@ -4942,6 +4947,47 @@ static s32 wl_sae_tx(struct net_device *dev, const u8 *buf, size_t len)
 	}
 	mutex_unlock(&sae->lock);
 	return err ? -EIO : 0;
+}
+
+/*
+ * Called with sae->lock held. Each step has WL_SAE_TIMEOUT_MS, but a second
+ * exchange must not make the whole longer than it could be with one: user space
+ * gives up after 10 seconds.
+ */
+static void wl_sae_set_deadline(struct wl_sae *sae)
+{
+	unsigned long end = sae->start + 2 * msecs_to_jiffies(WL_SAE_TIMEOUT_MS);
+
+	sae->deadline = jiffies + msecs_to_jiffies(WL_SAE_TIMEOUT_MS);
+	if (sae->restarted && time_after(sae->deadline, end))
+		sae->deadline = end;
+}
+
+/*
+ * The AP answered our Commit but none of our Confirms. If it refuses a wrong
+ * password only once and we missed that, it ignores the repeated Confirms, and
+ * only a new exchange can tell. Done once in a join.
+ */
+static bool wl_sae_need_restart(const struct wl_sae *sae)
+{
+	return !sae->restarted && sae->commit && !sae->confirm && sae->tx_confirm &&
+		!sae->tx_wait && sae->tx_tries >= WL_SAE_RESTART_TX &&
+		time_after(jiffies, sae->tx_time + msecs_to_jiffies(WL_SAE_RETRY_MS)) &&
+		time_before(jiffies, sae->start + msecs_to_jiffies(WL_SAE_TIMEOUT_MS));
+}
+
+/*
+ * After a restart: a late answer of the first exchange. User space would take
+ * it for an error of the new one, and that for a wrong password. A late refusal
+ * is still a refusal.
+ */
+static bool wl_sae_is_old(const struct wl_sae *sae, const struct ieee80211_mgmt *mgmt)
+{
+	if (!sae->restarted || sae->commit)
+		return false;
+	if (le16_to_cpu(mgmt->u.auth.auth_transaction) == 2)
+		return le16_to_cpu(mgmt->u.auth.status_code) == WLAN_STATUS_SUCCESS;
+	return !sae->tx_tries;		/* our new Commit is not sent yet */
 }
 
 static void wl_sae_work(struct work_struct *work)
@@ -4987,6 +5033,8 @@ static void wl_sae_work(struct work_struct *work)
 				WL_ERR(("SAE: auth frame of another connection\n"));
 			} else if (sae->have_seq && sae->last_seq == le16_to_cpu(mgmt->seq_ctrl)) {
 				WL_ERR(("SAE: repeated auth frame\n"));
+			} else if (wl_sae_is_old(sae, mgmt)) {
+				WL_ERR(("SAE: late auth frame of the first exchange\n"));
 			} else {
 				sae->have_seq = true;
 				sae->last_seq = le16_to_cpu(mgmt->seq_ctrl);
@@ -4998,8 +5046,7 @@ static void wl_sae_work(struct work_struct *work)
 				if (le16_to_cpu(mgmt->u.auth.auth_transaction) == 2)
 					sae->confirm = true;
 				else if (!sae->commit)	/* once: time for our Confirm */
-					sae->deadline = jiffies +
-						msecs_to_jiffies(WL_SAE_TIMEOUT_MS);
+					wl_sae_set_deadline(sae);
 				sae->commit = true;
 				frame = kmemdup(mgmt, len, GFP_KERNEL);
 				freq = sae->chan->center_freq;
@@ -5010,6 +5057,13 @@ static void wl_sae_work(struct work_struct *work)
 				!wl_sae_write32(sae, WL_SAE_RXCNT_ADDR, 0))
 				sae->rx_seen = 0;
 		}
+	} else if (wl_sae_need_restart(sae)) {
+		WL_ERR(("SAE: no answer to %d Confirms, new exchange\n", sae->tx_tries));
+		sae->restarted = true;
+		sae->commit = sae->tx_confirm = sae->have_seq = false;
+		sae->tx_tries = 0;
+		wl_sae_set_deadline(sae);
+		request = true;
 	} else if (sae->tx_wait ? time_after(jiffies, sae->listen_end) :
 		(sae->tx_tries && sae->tx_tries < WL_SAE_MAX_TX &&
 		time_after(jiffies, sae->tx_time + msecs_to_jiffies(WL_SAE_RETRY_MS)))) {
@@ -5216,11 +5270,13 @@ static s32 wl_sae_start(struct bcm_cfg80211 *cfg, struct net_device *dev,
 		goto out;
 	sae->requested = sae->auth_ok = sae->have_pmkid = false;
 	sae->commit = sae->confirm = false;
+	sae->tx_confirm = sae->restarted = false;
 	sae->tx_wait = sae->have_seq = false;
 	sae->listen_end = jiffies;
 	sae->rx_seen = sae->rx_total = 0;
 	sae->tx_tries = 0;
-	sae->deadline = jiffies + msecs_to_jiffies(WL_SAE_TIMEOUT_MS);
+	sae->start = jiffies;
+	wl_sae_set_deadline(sae);
 	dev->ieee80211_ptr->ext_auth_chan = sae->chan;
 	sae->active = true;
 	WL_ERR(("SAE: start, freq %d\n", sae->chan->center_freq));
