@@ -4416,6 +4416,7 @@ struct wl_sae {
 	bool active;
 	bool requested;		/* user space was asked to authenticate */
 	bool auth_ok;
+	bool confirm;		/* the AP has answered our Confirm */
 	bool have_pmkid;
 	bool roam_changed;
 	s32 saved_roam_off;
@@ -4918,6 +4919,8 @@ static void wl_sae_work(struct work_struct *work)
 					le16_to_cpu(mgmt->u.auth.auth_alg),
 					le16_to_cpu(mgmt->u.auth.auth_transaction),
 					le16_to_cpu(mgmt->u.auth.status_code), len));
+				if (le16_to_cpu(mgmt->u.auth.auth_transaction) == 2)
+					sae->confirm = true;
 				frame = kmemdup(mgmt, len, GFP_KERNEL);
 				freq = sae->chan->center_freq;
 				sae->tx_tries = 0;
@@ -4949,7 +4952,7 @@ out:
 	}
 	if (failed)
 		cfg80211_connect_result(dev, bssid, NULL, 0, NULL, 0,
-			WLAN_STATUS_UNSPECIFIED_FAILURE, GFP_KERNEL);
+			WLAN_STATUS_AUTH_TIMEOUT, GFP_KERNEL);
 }
 
 /* Offset of the PMKID count in the RSN IE (including the 2 byte header) */
@@ -5126,7 +5129,7 @@ static s32 wl_sae_start(struct bcm_cfg80211 *cfg, struct net_device *dev,
 		(err = wl_sae_write32(sae, WL_SAE_RXCNT_ADDR, 0)) ||
 		(err = wl_sae_set_rx(sae, 1)))
 		goto out;
-	sae->requested = sae->auth_ok = sae->have_pmkid = false;
+	sae->requested = sae->auth_ok = sae->confirm = sae->have_pmkid = false;
 	sae->rx_seen = 0;
 	sae->tx_tries = 0;
 	sae->deadline = jiffies + msecs_to_jiffies(WL_SAE_TIMEOUT_MS);
@@ -5164,7 +5167,7 @@ static void wl_sae_try_join(struct wiphy *wiphy, struct net_device *dev)
 	WL_ERR(("SAE: authenticated, join err %d\n", err));
 	if (err)
 		cfg80211_connect_result(dev, sae->bssid, NULL, 0, NULL, 0,
-			WLAN_STATUS_UNSPECIFIED_FAILURE, GFP_KERNEL);
+			WLAN_STATUS_AUTH_TIMEOUT, GFP_KERNEL);
 }
 
 static void wl_sae_new_pmkid(struct wiphy *wiphy, struct net_device *dev,
@@ -5183,10 +5186,25 @@ static void wl_sae_new_pmkid(struct wiphy *wiphy, struct net_device *dev,
 	wl_sae_try_join(wiphy, dev);
 }
 
+/*
+ * A wrong password shows only in the second step: the Confirm of one side does
+ * not fit. Android then asks for the password again on "unspecified failure"
+ * (newer versions also on "challenge failure") and otherwise just tries once
+ * more. So a refusal before that step must not look like one, and other reasons
+ * (the AP is full) stay as they are.
+ */
+static u16 wl_sae_fail_status(const struct wl_sae *sae, u16 status)
+{
+	if (status != WLAN_STATUS_UNSPECIFIED_FAILURE && status != WLAN_STATUS_CHALLENGE_FAIL)
+		return status;
+	return sae->confirm ? WLAN_STATUS_UNSPECIFIED_FAILURE : WLAN_STATUS_AUTH_TIMEOUT;
+}
+
 static int wl_cfg80211_external_auth(struct wiphy *wiphy, struct net_device *dev,
 	struct cfg80211_external_auth_params *params)
 {
 	struct wl_sae *sae = wl_sae;
+	u16 status = params->status;
 	bool ours;
 
 	WL_ERR(("SAE: user space reports status %d\n", params->status));
@@ -5199,14 +5217,16 @@ static int wl_cfg80211_external_auth(struct wiphy *wiphy, struct net_device *dev
 	ours = sae->active && sae->dev == dev && !memcmp(params->bssid, sae->bssid, ETH_ALEN);
 	if (ours && params->status == WLAN_STATUS_SUCCESS)
 		sae->auth_ok = true;
-	else if (ours)
+	else if (ours) {
+		status = wl_sae_fail_status(sae, params->status);
 		wl_sae_finish_locked(sae);
+	}
 	mutex_unlock(&sae->lock);
 	if (!ours)
 		return -ENOTCONN;
 	if (params->status != WLAN_STATUS_SUCCESS) {
 		cfg80211_connect_result(dev, params->bssid, NULL, 0, NULL, 0,
-			params->status, GFP_KERNEL);
+			status, GFP_KERNEL);
 		return 0;
 	}
 	if (params->pmkid)
