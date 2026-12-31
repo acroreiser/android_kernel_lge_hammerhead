@@ -4403,6 +4403,7 @@ static bool wl_rejoin_schedule(struct net_device *dev)
 #define WL_SAE_RETRY_MS		300
 #define WL_SAE_MAX_TX		10
 #define WL_SAE_DWELL_MS		120
+#define WL_SAE_DWELL_CONFIRM_MS	250	/* a refusal may come only once */
 #define WL_SAE_IE_MAX		512
 #define WL_SAE_PLCP_LEN		6
 #define WL_SAE_RING_HDR		2
@@ -4423,8 +4424,13 @@ struct wl_sae {
 	bool roam_changed;
 	s32 saved_roam_off;
 	u32 rx_seen;
+	u32 rx_total;
 	u32 tx_tries;
+	bool tx_wait;		/* a new frame waits for the end of the last dwell time */
+	bool have_seq;
+	u16 last_seq;
 	unsigned long tx_time;
+	unsigned long listen_end;
 	unsigned long deadline;
 	struct ieee80211_channel *chan;
 	struct cfg80211_connect_params sme;
@@ -4533,6 +4539,7 @@ static void wl_sae_finish_locked(struct wl_sae *sae)
 		return;
 	sae->active = false;
 	sae->tx_tries = 0;
+	sae->tx_wait = false;
 	sae->dev->ieee80211_ptr->ext_auth_chan = NULL;
 	wl_sae_set_rx(sae, 0);
 	wl_sae_write32(sae, WL_SAE_FLAG_ADDR, 0);
@@ -4564,14 +4571,16 @@ static s32 wl_sae_send_locked(struct wl_sae *sae)
 
 	if (wl_cfgp2p_find_idx(cfg, sae->dev, &bssidx) != BCME_OK)
 		return BCME_ERROR;
-	/* a frame is not sent while the dwell time of an older one goes on */
+	/* ends a scan, but not the dwell time of our own last frame, see wl_sae_tx() */
 	wl_cfg80211_scan_abort(cfg);
 	if ((err = wl_sae_write32(sae, WL_SAE_FLAG_ADDR, 1)))
 		return err;
 	err = wldev_iovar_setbuf_bsscfg(sae->dev, "actframe", &sae->af, sizeof(sae->af),
 		cfg->ioctl_buf, WLC_IOCTL_MAXLEN, bssidx, &cfg->ioctl_buf_sync);
 	sae->tx_tries++;
+	sae->tx_wait = false;
 	sae->tx_time = jiffies;
+	sae->listen_end = jiffies + msecs_to_jiffies(sae->af.dwell_time + 15);
 	WL_ERR(("SAE: sent auth frame, len %d, try %d, err %d\n",
 		sae->af.action_frame.len, sae->tx_tries, err));
 	return err;
@@ -4866,14 +4875,21 @@ static s32 wl_sae_tx(struct net_device *dev, const u8 *buf, size_t len)
 	if (sae->active && sae->dev == dev && !memcmp(mgmt->da, sae->bssid, ETH_ALEN)) {
 		memset(&sae->af, 0, sizeof(sae->af));
 		sae->af.channel = ieee80211_frequency_to_channel(sae->chan->center_freq);
-		sae->af.dwell_time = WL_SAE_DWELL_MS;
+		sae->af.dwell_time = le16_to_cpu(mgmt->u.auth.auth_transaction) == 2 ?
+			WL_SAE_DWELL_CONFIRM_MS : WL_SAE_DWELL_MS;
 		memcpy(&sae->af.BSSID, mgmt->bssid, ETH_ALEN);
 		memcpy(&sae->af.action_frame.da, mgmt->da, ETH_ALEN);
 		sae->af.action_frame.len = len - DOT11_MGMT_HDR_LEN;
 		memcpy(sae->af.action_frame.data, buf + DOT11_MGMT_HDR_LEN,
 			len - DOT11_MGMT_HDR_LEN);
 		sae->tx_tries = 0;
-		err = wl_sae_send_locked(sae);
+		/*
+		 * A frame is not sent while the dwell time of an older one goes on.
+		 * Aborting that one could take the radio off the channel just when
+		 * the answer comes, so let it end.
+		 */
+		sae->tx_wait = time_before(jiffies, sae->listen_end);
+		err = sae->tx_wait ? 0 : wl_sae_send_locked(sae);
 	}
 	mutex_unlock(&sae->lock);
 	return err ? -EIO : 0;
@@ -4893,8 +4909,9 @@ static void wl_sae_work(struct work_struct *work)
 		goto out;
 	memcpy(bssid, sae->bssid, ETH_ALEN);
 	if (time_after(jiffies, sae->deadline)) {
-		WL_ERR(("SAE: timeout, Commit %s, %d tries of the last frame\n",
-			sae->commit ? "answered" : "not answered", sae->tx_tries));
+		WL_ERR(("SAE: timeout, Commit %s, last frame: %d tries, %d frames seen\n",
+			sae->commit ? "answered" : "not answered", sae->tx_tries,
+			sae->rx_total));
 		failed = true;
 		wl_sae_finish_locked(sae);
 		goto out;
@@ -4910,13 +4927,20 @@ static void wl_sae_work(struct work_struct *work)
 				((u8 *)sae->mem + WL_SAE_RING_HDR + WL_SAE_PLCP_LEN);
 
 			sae->rx_seen++;
+			sae->rx_total++;
 			len = *(u16 *)sae->mem;
 			/* PLCP header in front, FCS at the end */
 			if (len > WL_SAE_SLOT_SIZE - WL_SAE_RING_HDR ||
 				len < WL_SAE_PLCP_LEN + DOT11_MGMT_HDR_LEN + 6 + DOT11_FCS_LEN) {
 				WL_ERR(("SAE: dropped auth frame, len %d\n", len));
-			} else if (!memcmp(mgmt->sa, sae->bssid, ETH_ALEN) &&
-				!memcmp(mgmt->da, dev->dev_addr, ETH_ALEN)) {
+			} else if (memcmp(mgmt->sa, sae->bssid, ETH_ALEN) ||
+				memcmp(mgmt->da, dev->dev_addr, ETH_ALEN)) {
+				WL_ERR(("SAE: auth frame of another connection\n"));
+			} else if (sae->have_seq && sae->last_seq == le16_to_cpu(mgmt->seq_ctrl)) {
+				WL_ERR(("SAE: repeated auth frame\n"));
+			} else {
+				sae->have_seq = true;
+				sae->last_seq = le16_to_cpu(mgmt->seq_ctrl);
 				len -= WL_SAE_PLCP_LEN + DOT11_FCS_LEN;
 				WL_ERR(("SAE: got auth frame, alg %d seq %d status %d len %d\n",
 					le16_to_cpu(mgmt->u.auth.auth_alg),
@@ -4932,9 +4956,14 @@ static void wl_sae_work(struct work_struct *work)
 				freq = sae->chan->center_freq;
 				sae->tx_tries = 0;
 			}
+			/* the ring is full and all read: the firmware begins again */
+			if (sae->rx_seen >= WL_SAE_SLOTS &&
+				!wl_sae_write32(sae, WL_SAE_RXCNT_ADDR, 0))
+				sae->rx_seen = 0;
 		}
-	} else if (sae->tx_tries && sae->tx_tries < WL_SAE_MAX_TX &&
-		time_after(jiffies, sae->tx_time + msecs_to_jiffies(WL_SAE_RETRY_MS))) {
+	} else if (sae->tx_wait ? time_after(jiffies, sae->listen_end) :
+		(sae->tx_tries && sae->tx_tries < WL_SAE_MAX_TX &&
+		time_after(jiffies, sae->tx_time + msecs_to_jiffies(WL_SAE_RETRY_MS)))) {
 		wl_sae_send_locked(sae);
 	}
 	schedule_delayed_work(&sae->work, msecs_to_jiffies(WL_SAE_POLL_MS));
@@ -5138,7 +5167,9 @@ static s32 wl_sae_start(struct bcm_cfg80211 *cfg, struct net_device *dev,
 		goto out;
 	sae->requested = sae->auth_ok = sae->have_pmkid = false;
 	sae->commit = sae->confirm = false;
-	sae->rx_seen = 0;
+	sae->tx_wait = sae->have_seq = false;
+	sae->listen_end = jiffies;
+	sae->rx_seen = sae->rx_total = 0;
 	sae->tx_tries = 0;
 	sae->deadline = jiffies + msecs_to_jiffies(WL_SAE_TIMEOUT_MS);
 	dev->ieee80211_ptr->ext_auth_chan = sae->chan;
