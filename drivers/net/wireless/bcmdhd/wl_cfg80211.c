@@ -4399,7 +4399,7 @@ static bool wl_rejoin_schedule(struct net_device *dev)
  * the PMK had been cached: open authentication plus the PMKID in the RSN IE.
  */
 #define WL_SAE_POLL_MS		10
-#define WL_SAE_TIMEOUT_MS	4000
+#define WL_SAE_TIMEOUT_MS	4000	/* for each of the two steps */
 #define WL_SAE_RETRY_MS		300
 #define WL_SAE_MAX_TX		10
 #define WL_SAE_DWELL_MS		120
@@ -4416,6 +4416,7 @@ struct wl_sae {
 	bool active;
 	bool requested;		/* user space was asked to authenticate */
 	bool auth_ok;
+	bool commit;		/* the AP has answered our Commit */
 	bool confirm;		/* the AP has answered our Confirm */
 	bool sae_network;	/* the last connect was to an SAE network */
 	bool have_pmkid;
@@ -4892,7 +4893,8 @@ static void wl_sae_work(struct work_struct *work)
 		goto out;
 	memcpy(bssid, sae->bssid, ETH_ALEN);
 	if (time_after(jiffies, sae->deadline)) {
-		WL_ERR(("SAE: timeout\n"));
+		WL_ERR(("SAE: timeout, Commit %s, %d tries of the last frame\n",
+			sae->commit ? "answered" : "not answered", sae->tx_tries));
 		failed = true;
 		wl_sae_finish_locked(sae);
 		goto out;
@@ -4922,6 +4924,10 @@ static void wl_sae_work(struct work_struct *work)
 					le16_to_cpu(mgmt->u.auth.status_code), len));
 				if (le16_to_cpu(mgmt->u.auth.auth_transaction) == 2)
 					sae->confirm = true;
+				else if (!sae->commit)	/* once: time for our Confirm */
+					sae->deadline = jiffies +
+						msecs_to_jiffies(WL_SAE_TIMEOUT_MS);
+				sae->commit = true;
 				frame = kmemdup(mgmt, len, GFP_KERNEL);
 				freq = sae->chan->center_freq;
 				sae->tx_tries = 0;
@@ -5130,7 +5136,8 @@ static s32 wl_sae_start(struct bcm_cfg80211 *cfg, struct net_device *dev,
 		(err = wl_sae_write32(sae, WL_SAE_RXCNT_ADDR, 0)) ||
 		(err = wl_sae_set_rx(sae, 1)))
 		goto out;
-	sae->requested = sae->auth_ok = sae->confirm = sae->have_pmkid = false;
+	sae->requested = sae->auth_ok = sae->have_pmkid = false;
+	sae->commit = sae->confirm = false;
 	sae->rx_seen = 0;
 	sae->tx_tries = 0;
 	sae->deadline = jiffies + msecs_to_jiffies(WL_SAE_TIMEOUT_MS);
